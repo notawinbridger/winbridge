@@ -1,0 +1,753 @@
+//! Running programs: environment assembly, supervision, logging, history,
+//! installers and desktop entries.
+
+use crate::analyze::{self, FileKind};
+use crate::config::{self, App, AppDb, AppKind, Config, Settings};
+use crate::paths::{home, Paths};
+use crate::prefix;
+use crate::runtime::{self, Kind, Runtime, Selection};
+use crate::util::{bail, file_time, now, read_json, Ctx, Result};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+use std::fs::File;
+use std::io::{IsTerminal, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
+use winbridge_pe::{PeInfo, Subsystem};
+
+/// One finished (or failed) launch, appended to `history.jsonl`.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct Session {
+    pub app: String,
+    pub exe: PathBuf,
+    pub runtime: String,
+    pub started: u64,
+    pub ended: u64,
+    pub exit_code: Option<i32>,
+    pub signal: Option<i32>,
+    pub log: PathBuf,
+    pub error: Option<String>,
+    /// Ended by `winbridge stop`.
+    #[serde(default)]
+    pub stopped: bool,
+}
+
+pub fn history(paths: &Paths) -> Vec<Session> {
+    std::fs::read_to_string(paths.history_file())
+        .map(|s| s.lines().filter_map(|l| serde_json::from_str(l).ok()).collect())
+        .unwrap_or_default()
+}
+
+fn append_history(paths: &Paths, s: &Session) -> Result<()> {
+    std::fs::create_dir_all(&paths.state)?;
+    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(paths.history_file())?;
+    writeln!(f, "{}", serde_json::to_string(s)?)?;
+    Ok(())
+}
+
+pub fn refuse_root() -> Result<()> {
+    if crate::util::is_root() {
+        return bail("refusing to run Windows programs as root. Run winbridge as your normal user");
+    }
+    Ok(())
+}
+
+/// Absolute path without requiring the file to stay put (symlinks resolved).
+pub fn absolute(p: &Path) -> Result<PathBuf> {
+    p.canonicalize().ctx(|| format!("{}", p.display()))
+}
+
+fn pe_of(path: &Path) -> Result<(FileKind, Option<PeInfo>)> {
+    let kind = analyze::classify(path)?;
+    let pe = match &kind {
+        FileKind::Pe(pe) => {
+            if !pe.subsystem.is_user_mode() {
+                return bail(format!(
+                    "{} is a {} image ({}), not a Windows application; it cannot run in user space",
+                    path.display(),
+                    pe.subsystem.as_str(),
+                    if pe.is_dll { "DLL" } else { "executable" }
+                ));
+            }
+            if pe.is_dll {
+                return bail(format!("{} is a DLL, not a program", path.display()));
+            }
+            Some((**pe).clone())
+        }
+        FileKind::Msi => None,
+        FileKind::Dos => return bail(format!("{} is a 16-bit DOS program; Wine cannot run it. Use DOSBox", path.display())),
+        FileKind::Other => return bail(format!("{} is not a Windows program", path.display())),
+    };
+    Ok((kind, pe))
+}
+
+/// Settings after applying matching profiles and then the app's own settings.
+fn effective_settings(paths: &Paths, app: &App) -> Result<(Settings, Vec<String>)> {
+    let sha = crate::util::sha256_file(&app.exe).unwrap_or_default();
+    let mut s = Settings::default();
+    let mut used = Vec::new();
+    for (file, prof) in config::load_profiles(paths)? {
+        if prof.matches(&app.exe, &sha) {
+            s = config::merge(&s, &prof.settings);
+            used.push(if prof.name.is_empty() { file.display().to_string() } else { prof.name.clone() });
+        }
+    }
+    Ok((config::merge(&s, &app.settings), used))
+}
+
+#[derive(Default)]
+pub struct Options {
+    pub args: Vec<String>,
+    pub wait_all: Option<bool>,
+    pub verbose: bool,
+    /// Installers: list the prefix's programs once the prefix exists, before the program starts.
+    pub snapshot: Option<std::cell::RefCell<BTreeSet<PathBuf>>>,
+}
+
+/// Log file opened for one session, shared by the output-copy threads.
+struct Log {
+    file: Arc<Mutex<File>>,
+    path: PathBuf,
+}
+
+impl Log {
+    fn open(paths: &Paths, app_id: &str, started: u64) -> Result<Log> {
+        let dir = paths.logs().join(app_id);
+        std::fs::create_dir_all(&dir).ctx(|| format!("creating {}", dir.display()))?;
+        let path = dir.join(format!("{}.log", file_time(started)));
+        let file = File::create(&path).ctx(|| format!("creating {}", path.display()))?;
+        Ok(Log { file: Arc::new(Mutex::new(file)), path })
+    }
+    fn line(&self, s: &str) {
+        if let Ok(mut f) = self.file.lock() {
+            let _ = writeln!(f, "[winbridge] {s}");
+        }
+    }
+    /// Copy a child's pipe into the log, optionally echoing it to our stderr.
+    fn pump(&self, mut src: impl Read + Send + 'static, echo: bool) -> std::thread::JoinHandle<()> {
+        let file = self.file.clone();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 8192];
+            while let Ok(n) = src.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                if let Ok(mut f) = file.lock() {
+                    let _ = f.write_all(&buf[..n]);
+                }
+                if echo {
+                    let _ = std::io::stderr().write_all(&buf[..n]);
+                }
+            }
+        })
+    }
+}
+
+/// Start a program in an app's prefix and supervise it until it (and, by default, the prefix) exits.
+/// `program` is the file to start; for ordinary runs it is `app.exe`.
+pub fn launch(paths: &Paths, cfg: &Config, app: &App, program: &Path, opts: &Options) -> Result<i32> {
+    refuse_root()?;
+    let (kind, pe) = pe_of(program)?;
+    let (settings, profiles) = effective_settings(paths, app)?;
+    config::validate_settings(&settings)?;
+    let runtimes = runtime::discover(paths);
+    let probe = match &pe {
+        Some(pe) => pe.clone(),
+        None => installer_probe(),
+    };
+    let is_installer = app.kind == AppKind::Installer || analyze::looks_like_installer(program, &kind);
+    let Selection { runtime: rt, reason } = runtime::select(&runtimes, settings.runtime.as_deref(), cfg, &probe, is_installer)?;
+
+    let started = now();
+    let log = Log::open(paths, &app.id, started)?;
+    log.line(&format!("app {} ({})", app.name, app.id));
+    log.line(&format!("program {}", program.display()));
+    log.line(&format!("runtime {} {} [{}]: {reason}", rt.id, rt.version, rt.root.display()));
+    if !profiles.is_empty() {
+        log.line(&format!("profiles {}", profiles.join(", ")));
+    }
+    let mut session = Session {
+        app: app.id.clone(),
+        exe: program.to_path_buf(),
+        runtime: rt.id.clone(),
+        started,
+        log: log.path.clone(),
+        ..Default::default()
+    };
+    let result = supervise(paths, cfg, app, program, &kind, pe.as_ref(), &settings, &rt, &log, opts);
+    session.ended = now();
+    session.stopped = std::fs::remove_file(paths.state.join("running").join(format!("{}.stopped", app.id))).is_ok();
+    if session.stopped {
+        log.line("stopped by user (winbridge stop)");
+    }
+    match &result {
+        Ok((code, sig)) => {
+            session.exit_code = *code;
+            session.signal = *sig;
+            log.line(&format!("exited code={code:?} signal={sig:?} after {}s", session.ended - started));
+        }
+        Err(e) => {
+            session.error = Some(e.to_string());
+            log.line(&format!("error: {e}"));
+        }
+    }
+    append_history(paths, &session)?;
+    AppDb::update(paths, |db| {
+        if let Some(a) = db.get_mut(&app.id) {
+            a.last_run = Some(started);
+        }
+        Ok(())
+    })?;
+    let (code, sig) = result.map_err(|e| format!("{e} (log: {})", log.path.display()))?;
+    Ok(code.unwrap_or(128 + sig.unwrap_or(0)))
+}
+
+/// Stand-in PE description for MSI packages (msiexec is an x86-64 built-in on 64-bit prefixes).
+fn installer_probe() -> PeInfo {
+    let mut f = vec![0u8; 0x400];
+    f[0..2].copy_from_slice(b"MZ");
+    f[0x3c] = 0x80;
+    f[0x80..0x84].copy_from_slice(b"PE\0\0");
+    f[0x84..0x86].copy_from_slice(&0x8664u16.to_le_bytes());
+    f[0x94..0x96].copy_from_slice(&240u16.to_le_bytes());
+    f[0x98..0x9a].copy_from_slice(&0x20bu16.to_le_bytes());
+    f[0x98 + 60..0x98 + 64].copy_from_slice(&0x200u32.to_le_bytes());
+    f[0x98 + 68] = 2;
+    winbridge_pe::parse(&f[..]).expect("static probe image is valid")
+}
+
+/// A run in progress: `<state>/running/<app>.json`, removed when the run ends.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Running {
+    pub pid: u32,
+    pub confined: bool,
+    pub runtime: String,
+    pub wineprefix: PathBuf,
+    pub started: u64,
+    /// Process start time (clock ticks since boot, /proc/<pid>/stat field 22), guards against PID reuse.
+    pub start_ticks: u64,
+}
+
+struct RunFile(PathBuf);
+
+impl RunFile {
+    fn create(paths: &Paths, app_id: &str, r: Running) -> Option<RunFile> {
+        let p = paths.state.join("running").join(format!("{app_id}.json"));
+        crate::util::write_json(&p, &r).ok().map(|_| RunFile(p))
+    }
+}
+
+impl Drop for RunFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Signals that end a supervised run: SIGTERM/SIGHUP always; SIGINT only for
+/// confined runs (unconfined programs share our terminal's process group and
+/// already receive the Ctrl-C themselves).
+fn term_signals() -> libc::sigset_t {
+    // SAFETY: plain sigset manipulation on a local value.
+    unsafe {
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        for s in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+            libc::sigaddset(&mut set, s);
+        }
+        set
+    }
+}
+
+/// Block the termination signals in this process and handle them on a thread
+/// with `sigwait` (no async-signal-safety constraints). While the run lasts a
+/// signal stops the program; after it ended, the signal exits WinBridge as usual.
+fn forward_signals(paths: &Paths, app_id: &str, confined: bool, done: std::sync::Arc<std::sync::atomic::AtomicBool>) {
+    let set = term_signals();
+    // SAFETY: changes only this thread's mask; threads spawned later inherit it.
+    unsafe { libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut()) };
+    let paths = paths.clone();
+    let app_id = app_id.to_string();
+    std::thread::spawn(move || loop {
+        let mut sig: libc::c_int = 0;
+        // SAFETY: set is a valid, initialised sigset; sig is a valid out pointer.
+        if unsafe { libc::sigwait(&set, &mut sig) } != 0 {
+            return;
+        }
+        if done.load(std::sync::atomic::Ordering::SeqCst) {
+            std::process::exit(128 + sig);
+        }
+        if sig == libc::SIGINT && !confined {
+            continue;
+        }
+        let _ = stop(&paths, &app_id);
+    });
+}
+
+/// Start time of a process in clock ticks since boot (field 22 of /proc/<pid>/stat).
+/// Wine rewrites its command line to the Windows path, so the cmdline cannot identify it.
+pub fn proc_start(pid: u32) -> Option<u64> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // The command name (field 2) may contain spaces or ')'; fields resume after the last ')'.
+    let rest = &stat[stat.rfind(')')? + 2..];
+    rest.split_whitespace().nth(19)?.parse().ok()
+}
+
+fn pid_alive(pid: u32, start_ticks: u64) -> bool {
+    proc_start(pid) == Some(start_ticks)
+}
+
+/// The live run of an app, if any (stale files from crashes are cleaned up).
+pub fn running(paths: &Paths, app_id: &str) -> Option<Running> {
+    let p = paths.state.join("running").join(format!("{app_id}.json"));
+    let r: Running = serde_json::from_slice(&std::fs::read(&p).ok()?).ok()?;
+    if pid_alive(r.pid, r.start_ticks) {
+        Some(r)
+    } else {
+        let _ = std::fs::remove_file(&p);
+        None
+    }
+}
+
+/// Stop a running app: kill its sandbox, or every process in its prefix.
+pub fn stop(paths: &Paths, app_id: &str) -> Result<bool> {
+    let Some(r) = running(paths, app_id) else { return Ok(false) };
+    // Tell the supervising process this exit was requested, for the log and history.
+    let _ = std::fs::write(paths.state.join("running").join(format!("{app_id}.stopped")), b"");
+    if r.confined {
+        // Killing bwrap kills its PID namespace (--die-with-parent).
+        let st = Command::new("kill").args(["-TERM", &r.pid.to_string()]).status()?;
+        if !st.success() {
+            return bail(format!("could not signal process {}", r.pid));
+        }
+    } else {
+        let rt = runtime::discover(paths).into_iter().find(|x| x.id == r.runtime).ok_or_else(|| format!("runtime {} not found", r.runtime))?;
+        prefix::kill_server(&rt, &r.wineprefix);
+    }
+    Ok(true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn supervise(
+    paths: &Paths,
+    cfg: &Config,
+    app: &App,
+    program: &Path,
+    kind: &FileKind,
+    pe: Option<&PeInfo>,
+    settings: &Settings,
+    rt: &Runtime,
+    log: &Log,
+    opts: &Options,
+) -> Result<(Option<i32>, Option<i32>)> {
+    let wineprefix = app.wineprefix();
+    {
+        let mut f = log.file.lock().map_err(|_| "log lock poisoned")?;
+        let template = paths.data.join("templates").join(&rt.id).join("pfx");
+        prefix::ensure(rt, &wineprefix, Some(&template), &cfg.wine_debug, &mut *f)?;
+    }
+    if let Some(snap) = &opts.snapshot {
+        *snap.borrow_mut() = program_files(&wineprefix.join("drive_c"));
+    }
+    let sandbox = settings.sandbox.unwrap_or(cfg.sandbox);
+    let win_path = prefix::prepare(&wineprefix, program, sandbox)?;
+    log.line(&format!("sandbox {sandbox}; windows path {win_path}"));
+
+    let mut overrides = settings.dll_overrides.clone();
+    // WinBridge owns desktop integration; stop Wine creating its own menu entries and file associations.
+    overrides.entry("winemenubuilder.exe".into()).or_default();
+    let mut env = prefix::base_env(rt, &wineprefix, &cfg.wine_debug);
+    env.push(("WINEDLLOVERRIDES".into(), config::dll_override_string(&overrides)));
+    env.extend(settings.env.iter().map(|(k, v)| (k.clone(), v.clone())));
+
+    let mut argv: Vec<String> = match kind {
+        FileKind::Msi => vec!["msiexec".into(), "/i".into(), win_path],
+        _ => vec![win_path],
+    };
+    argv.extend(settings.args.iter().cloned());
+    argv.extend(opts.args.iter().cloned());
+
+    let (exe, argv) = match (&rt.kind, &rt.proton) {
+        (Kind::Proton, Some(p)) => (p.clone(), std::iter::once("run".to_string()).chain(argv).collect::<Vec<_>>()),
+        _ => (rt.wine.clone(), argv),
+    };
+    let cwd = program.parent().unwrap_or(Path::new("/"));
+    let wait_all = opts.wait_all.unwrap_or(cfg.wait_for_prefix);
+    let isolation = settings.isolation.clone().unwrap_or_else(|| cfg.isolation.clone());
+    let confined = isolation == "bwrap";
+    let mut cmd = if confined {
+        let network = settings.network.unwrap_or(cfg.network);
+        let spec = crate::sandbox::Spec {
+            runtime: rt,
+            prefix_dir: &app.prefix,
+            program_dir: (!program.starts_with(&app.prefix)).then_some(cwd),
+            network,
+            controllers: settings.controllers.unwrap_or(false),
+            cwd,
+        };
+        log.line(&format!("isolation bwrap; network {network}; controllers {}", spec.controllers));
+        crate::sandbox::command(&spec, &exe, &argv, wait_all)?
+    } else {
+        let mut c = Command::new(&exe);
+        c.args(&argv);
+        c
+    };
+    cmd.envs(env.iter().cloned()).current_dir(cwd);
+    for (k, v) in &env {
+        if k != "WINEPREFIX" {
+            log.line(&format!("env {k}={v}"));
+        }
+    }
+    log.line(&format!("exec {} {}", cmd.get_program().to_string_lossy(), argv.join(" ")));
+
+    let console = pe.is_some_and(|p| p.subsystem == Subsystem::WindowsConsole);
+    let interactive = console && std::io::stdin().is_terminal();
+    // Console programs keep the terminal; GUI programs' output only goes to the log.
+    cmd.stdin(if interactive { Stdio::inherit() } else { Stdio::null() });
+    cmd.stdout(if console { Stdio::inherit() } else { Stdio::piped() });
+    cmd.stderr(Stdio::piped());
+    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    forward_signals(paths, &app.id, confined, done.clone());
+    // Marks the run as over however supervise() returns (success or error).
+    struct RunOver(std::sync::Arc<std::sync::atomic::AtomicBool>);
+    impl Drop for RunOver {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    let _over = RunOver(done.clone());
+    // The child must not inherit our blocked mask.
+    // SAFETY: sigemptyset/sigprocmask are async-signal-safe, as pre_exec requires.
+    unsafe {
+        use std::os::unix::process::CommandExt;
+        cmd.pre_exec(|| {
+            let mut empty: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&mut empty);
+            libc::sigprocmask(libc::SIG_SETMASK, &empty, std::ptr::null_mut());
+            Ok(())
+        });
+    }
+    let mut child = cmd.spawn().ctx(|| format!("starting {}", cmd.get_program().to_string_lossy()))?;
+    let _running = RunFile::create(paths, &app.id, Running {
+        pid: child.id(),
+        confined,
+        runtime: rt.id.clone(),
+        wineprefix: wineprefix.clone(),
+        started: now(),
+        start_ticks: proc_start(child.id()).unwrap_or(0),
+    });
+    let mut pumps = Vec::new();
+    if let Some(out) = child.stdout.take() {
+        pumps.push(log.pump(out, opts.verbose));
+    }
+    if let Some(err) = child.stderr.take() {
+        pumps.push(log.pump(err, opts.verbose || console));
+    }
+    let status = child.wait()?;
+    // Confined runs already waited inside the sandbox (its wineserver is private).
+    if wait_all && !confined {
+        log.line("waiting for remaining processes in the prefix (wineserver -w)");
+        prefix::wait_server(rt, &wineprefix, &cfg.wine_debug);
+    }
+    for p in pumps {
+        let _ = p.join();
+    }
+    use std::os::unix::process::ExitStatusExt;
+    Ok((status.code(), status.signal()))
+}
+
+/// Get or create the app entry for a program that is run directly.
+pub fn app_for(paths: &Paths, exe: &Path, kind: AppKind) -> Result<App> {
+    let exe = absolute(exe)?;
+    if let Some(a) = AppDb::load(paths)?.by_exe(&exe) {
+        return Ok(a.clone());
+    }
+    let (_, pe) = pe_of(&exe)?;
+    let id = config::app_id(&exe);
+    let app = App {
+        prefix: paths.prefixes().join(&id),
+        id,
+        name: exe.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(),
+        exe: exe.clone(),
+        kind,
+        arch: pe.map(|p| p.arch.as_str().to_string()).unwrap_or_else(|| "msi".into()),
+        settings: Settings::default(),
+        installed_from: None,
+        created: now(),
+        last_run: None,
+    };
+    AppDb::update(paths, |db| match db.by_exe(&exe) {
+        // Another process registered it meanwhile.
+        Some(a) => Ok(a.clone()),
+        None => {
+            db.upsert(app.clone());
+            Ok(app)
+        }
+    })
+}
+
+/// Windows programs under `drive_c`, excluding Wine's own `windows/` tree.
+fn program_files(drive_c: &Path) -> BTreeSet<PathBuf> {
+    fn walk(dir: &Path, depth: usize, out: &mut BTreeSet<PathBuf>) {
+        if depth > 8 {
+            return;
+        }
+        let Ok(rd) = std::fs::read_dir(dir) else { return };
+        for e in rd.flatten() {
+            let Ok(ft) = e.file_type() else { continue };
+            let p = e.path();
+            if ft.is_dir() {
+                walk(&p, depth + 1, out);
+            } else if ft.is_file() && p.extension().is_some_and(|x| x.eq_ignore_ascii_case("exe")) {
+                out.insert(p);
+            }
+        }
+    }
+    let mut out = BTreeSet::new();
+    let Ok(rd) = std::fs::read_dir(drive_c) else { return out };
+    for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().to_ascii_lowercase();
+        if name != "windows" && e.file_type().is_ok_and(|t| t.is_dir()) {
+            walk(&e.path(), 0, &mut out);
+        }
+    }
+    out
+}
+
+const NOT_MAIN: [&str; 12] =
+    ["unins", "uninst", "setup", "install", "update", "crash", "helper", "redist", "dxsetup", "vc_redist", "report", "elevate"];
+
+/// Rank new executables: real GUI programs first, then by size.
+pub fn rank_candidates(new: &[PathBuf]) -> Vec<PathBuf> {
+    let mut scored: Vec<(i64, PathBuf)> = new
+        .iter()
+        .filter(|p| {
+            let n = p.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+            !NOT_MAIN.iter().any(|bad| n.contains(bad))
+        })
+        .map(|p| {
+            let size = std::fs::metadata(p).map(|m| m.len() as i64).unwrap_or(0);
+            let gui = std::fs::File::open(p)
+                .ok()
+                .and_then(|f| winbridge_pe::parse(&f).ok())
+                .is_some_and(|pe| pe.subsystem == Subsystem::WindowsGui && !pe.is_dll);
+            (if gui { 1 << 40 } else { 0 } + size, p.clone())
+        })
+        .collect();
+    scored.sort_by_key(|s| std::cmp::Reverse(s.0));
+    scored.into_iter().map(|(_, p)| p).collect()
+}
+
+/// Run an installer in a fresh prefix and register the program it installed.
+pub fn install(paths: &Paths, cfg: &Config, installer: &Path, name: Option<&str>, opts: &Options) -> Result<App> {
+    refuse_root()?;
+    let installer = absolute(installer)?;
+    let id = config::app_id(&installer);
+    let db = AppDb::load(paths)?;
+    if let Some(existing) = db.get(&id) {
+        if existing.kind == AppKind::Application {
+            return bail(format!("already installed as '{}' ({}). Remove it first with `winbridge remove {}`", existing.name, existing.id, existing.id));
+        }
+    }
+    let mut app = app_for(paths, &installer, AppKind::Installer)?;
+    let drive_c = app.wineprefix().join("drive_c");
+    let run_opts = Options {
+        args: opts.args.clone(),
+        verbose: opts.verbose,
+        wait_all: Some(true),
+        snapshot: Some(Default::default()),
+    };
+    let code = launch(paths, cfg, &app, &installer, &run_opts)?;
+    let before = run_opts.snapshot.map(|s| s.into_inner()).unwrap_or_default();
+    let after = program_files(&drive_c);
+    let new: Vec<PathBuf> = after.difference(&before).cloned().collect();
+    let ranked = rank_candidates(&new);
+    eprintln!("installer exited with code {code}; {} new program(s) in the prefix", new.len());
+
+    let chosen = match ranked.as_slice() {
+        [] => None,
+        [one] => Some(one.clone()),
+        many if std::io::stdin().is_terminal() => {
+            for (i, p) in many.iter().enumerate().take(20) {
+                eprintln!("  [{}] {}", i + 1, p.strip_prefix(&drive_c).unwrap_or(p).display());
+            }
+            eprint!("Which program should this app start? [1] ");
+            let _ = std::io::stderr().flush();
+            let mut line = String::new();
+            std::io::stdin().read_line(&mut line)?;
+            let i: usize = line.trim().parse().unwrap_or(1);
+            Some(many.get(i.saturating_sub(1)).unwrap_or(&many[0]).clone())
+        }
+        many => Some(many[0].clone()),
+    };
+    let found = chosen.is_some();
+    app = AppDb::update(paths, |db| {
+        let slot = db.get_mut(&app.id).ok_or("app entry vanished during install")?;
+        if let Some(exe) = chosen {
+            slot.exe = exe.clone();
+            slot.kind = AppKind::Application;
+            slot.installed_from = Some(installer.clone());
+            if let Some(n) = name {
+                slot.name = n.to_string();
+            } else if let Some(stem) = exe.file_stem() {
+                slot.name = stem.to_string_lossy().into_owned();
+            }
+            if let Ok(f) = std::fs::File::open(&exe) {
+                if let Ok(pe) = winbridge_pe::parse(&f) {
+                    slot.arch = pe.arch.as_str().to_string();
+                }
+            }
+        }
+        Ok(slot.clone())
+    })?;
+    if found {
+        write_desktop_entry(paths, &app)?;
+    } else {
+        eprintln!(
+                "no new program found. The prefix is kept at {}.\nPick one later with `winbridge configure {} --exe <path>`, or delete it with `winbridge remove {}`",
+                app.wineprefix().display(),
+                app.id,
+                app.id
+            );
+    }
+    Ok(app)
+}
+
+pub fn desktop_dir() -> PathBuf {
+    match std::env::var_os("XDG_DATA_HOME") {
+        Some(d) if Path::new(&d).is_absolute() => PathBuf::from(d).join("applications"),
+        _ => home().join(".local/share/applications"),
+    }
+}
+
+pub fn desktop_file(app_id: &str) -> PathBuf {
+    desktop_dir().join(format!("winbridge-{app_id}.desktop"))
+}
+
+/// Desktop Entry spec: strip control characters; escape for `Name=` values.
+fn desktop_text(s: &str) -> String {
+    s.chars().filter(|c| !c.is_control()).collect::<String>().replace('\\', "\\\\")
+}
+
+pub fn icon_file(paths: &Paths, app_id: &str) -> PathBuf {
+    paths.data.join("icons").join(format!("{app_id}.ico"))
+}
+
+/// Save the program's own icon (from its PE resources). Returns None when it has none.
+pub fn save_icon(paths: &Paths, app: &App) -> Option<PathBuf> {
+    let f = File::open(&app.exe).ok()?;
+    let pe = winbridge_pe::parse(&f).ok()?;
+    let ico = winbridge_pe::extract_icon(&f, &pe).ok()??;
+    let path = icon_file(paths, &app.id);
+    std::fs::create_dir_all(path.parent()?).ok()?;
+    std::fs::write(&path, ico).ok()?;
+    Some(path)
+}
+
+pub fn write_desktop_entry(paths: &Paths, app: &App) -> Result<PathBuf> {
+    if std::env::var_os("WINBRIDGE_HOME").is_some() {
+        // Test/portable mode: never touch the real desktop menu.
+        return Ok(PathBuf::new());
+    }
+    let me = std::env::current_exe()?;
+    let me = me.display().to_string();
+    if me.contains(['"', '`', '$', '\\', '\n']) {
+        return bail("winbridge's own path contains characters that are unsafe in a desktop entry");
+    }
+    let icon = save_icon(paths, app)
+        .map(|p| p.display().to_string())
+        .filter(|p| !p.contains(['\n', '\\']))
+        .unwrap_or_else(|| "application-x-ms-dos-executable".into());
+    let wm_class = app.exe.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+    let body = format!(
+        "[Desktop Entry]\nType=Application\nName={}\nComment=Windows application (WinBridge)\nExec=\"{me}\" run --app {}\nIcon={icon}\nCategories=X-WinBridge;\nStartupWMClass={}\nTerminal=false\n",
+        desktop_text(&app.name),
+        app.id,
+        desktop_text(&wm_class),
+        icon = icon,
+    );
+    let path = desktop_file(&app.id);
+    std::fs::create_dir_all(desktop_dir())?;
+    std::fs::write(&path, body).ctx(|| format!("writing {}", path.display()))?;
+    Ok(path)
+}
+
+/// Delete an app: its prefix (only inside WinBridge's prefix directory), desktop entry and database row.
+pub fn remove(paths: &Paths, app: &App, keep_prefix: bool, purge_logs: bool) -> Result<()> {
+    refuse_root()?;
+    let root = paths.prefixes().canonicalize().ok();
+    let shared: Vec<String> = AppDb::load(paths)?.sharing_prefix(app).map(|a| a.id.clone()).collect();
+    if !shared.is_empty() && !keep_prefix {
+        eprintln!("keeping the prefix: it is shared with {}", shared.join(", "));
+    }
+    if !keep_prefix && shared.is_empty() && app.prefix.exists() {
+        let p = app.prefix.canonicalize()?;
+        let meta = std::fs::symlink_metadata(&app.prefix)?;
+        let inside = root.as_ref().is_some_and(|r| p.starts_with(r) && p != *r);
+        if !inside || meta.file_type().is_symlink() {
+            return bail(format!("refusing to delete {}: it is not inside {}", p.display(), paths.prefixes().display()));
+        }
+        // Stop anything still running in the prefix before deleting it.
+        if let Some(rt) = runtime::discover(paths).into_iter().next() {
+            prefix::kill_server(&rt, &app.wineprefix());
+        }
+        // remove_dir_all does not follow symlinks (dosdevices/z: -> / is safe).
+        std::fs::remove_dir_all(&p).ctx(|| format!("deleting {}", p.display()))?;
+    }
+    for f in [desktop_file(&app.id), icon_file(paths, &app.id)] {
+        if f.exists() {
+            std::fs::remove_file(&f)?;
+        }
+    }
+    if purge_logs {
+        let logs = paths.logs().join(&app.id);
+        if logs.is_dir() {
+            std::fs::remove_dir_all(&logs)?;
+        }
+    }
+    AppDb::update(paths, |db| {
+        db.apps.retain(|a| a.id != app.id);
+        Ok(())
+    })
+}
+
+/// Read a JSON file as untyped value (used by `configure --show`).
+pub fn read_value(path: &Path) -> Result<serde_json::Value> {
+    read_json::<serde_json::Value>(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ranking_skips_uninstallers() {
+        let dir = std::env::temp_dir().join(format!("wb-rank-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("unins000.exe");
+        let b = dir.join("Game.exe");
+        std::fs::write(&a, vec![0u8; 5000]).unwrap();
+        std::fs::write(&b, vec![0u8; 10]).unwrap();
+        assert_eq!(rank_candidates(&[a, b.clone()]), vec![b]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn desktop_text_strips_control() {
+        assert_eq!(desktop_text("a\nb\\c"), "ab\\\\c");
+    }
+
+    #[test]
+    fn proc_start_identifies_processes() {
+        let me = std::process::id();
+        let t = proc_start(me).expect("own start time");
+        assert!(pid_alive(me, t));
+        assert!(!pid_alive(me, t + 1), "a different start time means a reused PID");
+        assert!(proc_start(u32::MAX).is_none());
+    }
+
+    #[test]
+    fn probe_is_valid() {
+        assert_eq!(installer_probe().arch, winbridge_pe::Arch::X86_64);
+    }
+}

@@ -1,0 +1,159 @@
+import QtQuick
+import QtQuick.Controls
+import QtQuick.Layouts
+
+// Edits one application's settings; emits the `winbridge configure` arguments.
+Dialog {
+    id: root
+
+    property var app: null
+    property var runtimeIds: []
+    property var apps: []
+    readonly property var otherApps: app ? apps.filter(a => a.id !== app.id && a.prefix !== app.prefix) : []
+
+    signal applyRequested(var args)
+    signal redistRequested(string appId)
+
+    function mapToText(m) {
+        return Object.keys(m || {}).map(k => k + "=" + m[k]).join("\n")
+    }
+    function textToMap(t) {
+        const m = {}
+        t.split("\n").map(l => l.trim()).filter(l => l.length > 0).forEach(l => {
+            const i = l.indexOf("=")
+            if (i > 0)
+                m[l.slice(0, i).trim()] = l.slice(i + 1).trim()
+        })
+        return m
+    }
+    function load() {
+        const s = app.settings
+        nameField.text = app.name
+        runtimeBox.currentIndex = Math.max(0, runtimeBox.model.indexOf(s.runtime || "auto"))
+        sandboxBox.currentIndex = s.sandbox === null || s.sandbox === undefined ? 0 : (s.sandbox ? 1 : 2)
+        envArea.text = mapToText(s.env)
+        dllArea.text = mapToText(s.dll_overrides)
+        argsField.text = (s.args || []).join(" ")
+        isolationBox.currentIndex = s.isolation === "none" ? 1 : s.isolation === "bwrap" ? 2 : 0
+        networkBox.currentIndex = s.network === null || s.network === undefined ? 0 : (s.network ? 1 : 2)
+        shareBox.currentIndex = 0
+    }
+
+    title: app ? qsTr("Settings: %1").arg(app.name) : ""
+    modal: true
+    standardButtons: Dialog.Ok | Dialog.Cancel
+    width: Math.min(560, parent ? parent.width - 40 : 560)
+    anchors.centerIn: parent
+    onAboutToShow: load()
+
+    onAccepted: {
+        const s = app.settings
+        const args = ["configure", app.id, "--json", "--name", nameField.text,
+                      "--runtime", runtimeBox.currentText,
+                      "--sandbox", ["default", "on", "off"][sandboxBox.currentIndex], "--clear-args"]
+        const env = textToMap(envArea.text)
+        const dll = textToMap(dllArea.text)
+        Object.keys(s.env || {}).filter(k => !(k in env)).forEach(k => args.push("--unset-env", k))
+        Object.keys(s.dll_overrides || {}).filter(k => !(k in dll)).forEach(k => args.push("--remove-dll", k))
+        Object.keys(env).forEach(k => args.push("--env", k + "=" + env[k]))
+        Object.keys(dll).forEach(k => args.push("--dll", k + "=" + dll[k]))
+        // shortcut: arguments split on spaces; quoted arguments need the CLI (`--arg` per argument).
+        argsField.text.split(" ").filter(a => a.length > 0).forEach(a => args.push("--arg=" + a))
+        args.push("--isolation", ["default", "none", "bwrap"][isolationBox.currentIndex])
+        args.push("--network", ["default", "on", "off"][networkBox.currentIndex])
+        if (shareBox.currentIndex > 0)
+            args.push("--share-prefix-with", otherApps[shareBox.currentIndex - 1].id)
+        applyRequested(args)
+    }
+
+    GridLayout {
+        anchors.fill: parent
+        columns: 2
+        columnSpacing: 12
+        rowSpacing: 8
+
+        Label { text: qsTr("Name") }
+        TextField { id: nameField; objectName: "nameField"; Layout.fillWidth: true }
+
+        Label { text: qsTr("Runtime") }
+        ComboBox {
+            id: runtimeBox
+            objectName: "runtimeBox"
+            Layout.fillWidth: true
+            model: ["auto"].concat(root.runtimeIds)
+        }
+
+        Label { text: qsTr("Sandbox") }
+        ComboBox {
+            id: sandboxBox
+            objectName: "sandboxBox"
+            Layout.fillWidth: true
+            model: [qsTr("Global default"), qsTr("On (no Z: drive, no home folders)"), qsTr("Off")]
+        }
+
+        Label { text: qsTr("Isolation") }
+        ComboBox {
+            id: isolationBox
+            objectName: "isolationBox"
+            Layout.fillWidth: true
+            model: [qsTr("Global default"), qsTr("None"), qsTr("bubblewrap (no access to home, own processes)")]
+        }
+
+        Label { text: qsTr("Network") }
+        ComboBox {
+            id: networkBox
+            objectName: "networkBox"
+            Layout.fillWidth: true
+            enabled: isolationBox.currentIndex !== 1
+            model: [qsTr("Global default"), qsTr("Allowed"), qsTr("Blocked (bubblewrap only)")]
+        }
+
+        Label { text: qsTr("Prefix") }
+        ComboBox {
+            id: shareBox
+            objectName: "shareBox"
+            Layout.fillWidth: true
+            model: [qsTr("Keep its own prefix")].concat(root.otherApps.map(a => qsTr("Share with %1").arg(a.name)))
+        }
+
+        Label { text: qsTr("Environment\n(KEY=VALUE per line)") }
+        TextArea {
+            id: envArea
+            objectName: "envArea"
+            Layout.fillWidth: true
+            Layout.preferredHeight: 70
+            font.family: "monospace"
+            placeholderText: "DXVK_HUD=fps"
+        }
+
+        Label { text: qsTr("DLL overrides\n(name=n|b|n,b|b,n|empty)") }
+        TextArea {
+            id: dllArea
+            objectName: "dllArea"
+            Layout.fillWidth: true
+            Layout.preferredHeight: 70
+            font.family: "monospace"
+            placeholderText: "d3dx9_43=n,b"
+        }
+
+        Label { text: qsTr("Redistributables") }
+        Button {
+            objectName: "redistButton"
+            text: qsTr("Install Visual C++ runtime (x64 + x86)")
+            ToolTip.visible: hovered
+            ToolTip.text: qsTr("Downloads Microsoft's installers, verifies their Authenticode signature, and installs them into this app's prefix")
+            onClicked: {
+                root.redistRequested(root.app.id)
+                root.close()
+            }
+        }
+
+        Label { text: qsTr("Arguments") }
+        TextField {
+            id: argsField
+            objectName: "argsField"
+            Layout.fillWidth: true
+            placeholderText: "-windowed"
+        }
+    }
+}

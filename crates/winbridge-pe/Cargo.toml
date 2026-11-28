@@ -1,0 +1,10 @@
+[package]
+name = "winbridge-pe"
+description = "Defensive Portable Executable (PE/COFF) header and import parser"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }

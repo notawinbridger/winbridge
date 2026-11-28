@@ -1,0 +1,56 @@
+# Roadmap
+
+## Milestone 0: safety (done 2026-11-28)
+- [x] System inspection; verified kernel/boot backup in `/var/backups/winbridge-kernel-backup/`
+- [x] `RECOVERY.md`, reviewed and approved
+- [x] Fallback kernel `linux-lts` installed (GRUB entry pending approval)
+
+## Milestone 1: CLI runtime manager (done, this release)
+- [x] PE analyzer with fuzz-style robustness tests
+- [x] Wine/Proton discovery and automatic selection
+- [x] Per-app prefixes, sandbox (no `Z:`, no `$HOME` links), DLL overrides, env, profiles
+- [x] run / install / inspect / list / runtimes / configure / logs / doctor / remove
+- [x] backup / restore (verified, saves the current files first) / recovery
+- [x] update: package check (`checkupdates`), SHA-512-verified GE-Proton download
+- [x] binfmt_misc integration (`integrate --enable/--disable`), `winbridge-exec` entry point
+- [x] Enable binfmt on the development machine (approved and verified 2026-11-28)
+- [x] GRUB entry for linux-lts; default kept on `linux` by entry ID (approved 2026-11-28)
+
+## Milestone 2: desktop integration and GUI (done, except as noted)
+- [x] MIME association so double-clicking `.exe`/`.msi` uses WinBridge (`integrate --desktop`)
+- [x] `winbridge open`: installs installers, runs programs, notifies on errors
+- [x] Icon extraction from PE resources (RT_GROUP_ICON to .ico) for menu entries
+- [x] Qt 6 / QML GUI driven by `winbridge … --json`: apps, inspect, runtimes,
+      logs, system (kernel/binfmt/backups/recovery/doctor), settings
+- [x] Automated GUI tests (Qt Quick Test, 9 cases against the real CLI: `gui/tests/run.sh`)
+- [x] Proton tested end to end with GE-Proton11-14 (unconfined and under bwrap)
+
+## Milestone 3: isolation and robustness (done, except as noted)
+- [x] Optional bubblewrap confinement (`--isolation bwrap`), tested with real commands inside the sandbox
+- [x] Network-off option per app (`--network off`, bwrap without `--share-net`)
+- [x] Prefix size investigated (docs/prefix-size.md); opt-in shared prefix (`--share-prefix-with`)
+- [x] Reflink prefix templates on btrfs/XFS (automatic; tested on an XFS image: a second prefix cost 5 MB instead of 380 MB)
+- [x] `doctor` reports unused prefixes and whether bubblewrap is usable
+- [x] File locking on `apps.json` (`AppDb::update`, `flock` via `File::lock`)
+- [x] `winbridge stop <app>`, running state in `list` and the GUI (PID + start time, safe against PID reuse)
+- [x] SIGTERM/SIGHUP (and SIGINT for confined runs) to winbridge stop the program
+- [x] "Stopped by user" recorded in run history
+- [x] Game controller passthrough in bwrap (`--controllers on`: /dev/input, hidraw, /run/udev)
+- [x] Recursive dependency checks: native DLLs in the program directory and the prefix are followed
+- [x] Redistributable helpers: `winbridge redist install <app> vcrun-x64 vcrun-x86`, Authenticode-verified
+      with `osslsigncode` against pinned Microsoft roots (signer must be Microsoft Corporation)
+
+## Milestone 4: runtime provisioning (done, except as noted)
+- [x] Wine builds from the Arch Linux Archive, `gpgv`-verified against pacman's keyring, revoked keys rejected
+- [x] Per-app pinned runtime versions; `runtimes --remove` / `--gc` (refuses runtimes in use)
+- [x] Profile management and verified import (pinned SHA-256 or OpenPGP signature); bundles of several profiles
+- [x] "Stopped by user" recorded in run history
+- [x] Publishing tooling for a signed collection: `profiles bundle`, `scripts/sign-profiles.sh`, `profiles/`
+- [x] Real programs tested (docs/compatibility.md): PuTTY, 7-Zip, Notepad++ all work with default
+      settings, so the collection correctly holds no profiles yet
+- [ ] More programs, especially Direct3D games and .NET applications, where profiles are more likely to be needed
+- [x] Missing shared libraries of a runtime are detected (`doctor`, and after `update --wine`)
+
+## Research track (no system changes without approval)
+- [ ] Kernel: re-evaluate a PE recognition module only if binfmt_misc proves insufficient
+      (see docs/kernel-integration.md); would be built for a separate test kernel, never the default

@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=WinBridge
+GenericName=Windows Program Manager
+Comment=Install, run and manage Windows programs
+Exec=winbridge-gui
+Icon=application-x-ms-dos-executable
+Categories=System;
+Terminal=false
