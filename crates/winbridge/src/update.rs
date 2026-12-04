@@ -79,6 +79,10 @@ pub fn ge_release(tag: Option<&str>) -> Result<Release> {
 
 /// Pick the x86-64 tarball and its checksum file from a release.
 pub fn ge_assets(r: &Release) -> Result<(&Asset, &Asset)> {
+    // The tag comes from the network and names the runtime directory and the cached tarball.
+    if r.tag_name.is_empty() || r.tag_name.starts_with('.') || !r.tag_name.chars().all(|c| c.is_ascii_alphanumeric() || "-._".contains(c)) {
+        return bail(format!("refusing release with unexpected tag name '{}'", r.tag_name));
+    }
     let arch = std::env::consts::ARCH;
     let tar = r
         .assets
@@ -118,11 +122,11 @@ pub fn expected_hash(sumfile: &str, file: &str) -> Option<String> {
 pub fn install_ge(paths: &Paths, tag: Option<&str>) -> Result<PathBuf> {
     crate::launch::refuse_root()?;
     let rel = ge_release(tag)?;
+    let (tar, sum) = ge_assets(&rel)?;
     let dest = paths.runtimes().join(&rel.tag_name);
     if dest.exists() {
         return bail(format!("{} is already installed at {}", rel.tag_name, dest.display()));
     }
-    let (tar, sum) = ge_assets(&rel)?;
     std::fs::create_dir_all(&paths.cache)?;
     let tarball = paths.cache.join(&tar.name);
     eprintln!("downloading {} ({})", tar.name, crate::util::human_size(tar.size));
@@ -368,5 +372,16 @@ mod tests {
         assert_eq!(t.name, format!("GE-Proton11-14-{}.tar.gz", std::env::consts::ARCH));
         assert!(s.name.ends_with(".sha512sum"));
         assert!(curl("http://insecure", None).is_err());
+    }
+
+    /// `tag_name` comes from the network and becomes a path under runtimes/ and cache/.
+    #[test]
+    fn hostile_release_tag_is_refused() {
+        for tag in ["../../../.config/autostart/x", "/tmp/x", "a/b", ".."] {
+            let arch = std::env::consts::ARCH;
+            let a = |n: String| Asset { browser_download_url: format!("https://x/{n}"), name: n, size: 1 };
+            let r = Release { tag_name: tag.into(), assets: vec![a(format!("{tag}-{arch}.tar.gz")), a(format!("{tag}-{arch}.sha512sum"))] };
+            assert!(ge_assets(&r).is_err(), "{tag}");
+        }
     }
 }

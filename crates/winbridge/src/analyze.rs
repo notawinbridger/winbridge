@@ -205,6 +205,34 @@ mod tests {
         assert_eq!(miss.needed_by, "helper.dll");
     }
 
+    /// A FIFO named like an imported DLL (archives can carry one) must not hang `inspect`.
+    #[test]
+    fn fifo_named_like_a_dll_does_not_hang() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = std::env::temp_dir().join(format!("wb-fifo-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("app.exe");
+        std::fs::write(&exe, pe_with_imports(&["helper.dll"])).unwrap();
+        let fifo = dir.join("helper.dll");
+        let c = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: c is a valid NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        let FileKind::Pe(pe) = classify(&exe).unwrap() else { panic!() };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let e = exe.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(resolve(&pe, &e, None, None));
+        });
+        let deps = rx.recv_timeout(std::time::Duration::from_secs(5));
+        if deps.is_err() {
+            // Release the reader stuck in open() before cleaning up.
+            let _ = std::fs::OpenOptions::new().write(true).open(&fifo);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+        let deps = deps.expect("resolve() blocked opening a FIFO");
+        assert_eq!(deps[0].status, DepStatus::Missing);
+    }
+
     /// Minimal PE32+ image importing `imports` (same layout as winbridge-pe's test builder).
     pub(crate) fn pe_with_imports(imports: &[&str]) -> Vec<u8> {
         let (e_lfanew, opt_size, headers, sec_rva, sec_raw) = (0x80usize, 240usize, 0x200usize, 0x1000u32, 0x200u32);

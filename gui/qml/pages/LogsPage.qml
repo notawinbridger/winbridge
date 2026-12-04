@@ -23,14 +23,17 @@ Page {
         if (s.stopped)
             return qsTr("stopped by user")
         if (s.error)
-            return qsTr("error")
-        if (s.exit_code !== null)
+            return qsTr("error: %1").arg(s.error)
+        if (s.exit_code !== null && s.exit_code !== undefined)
             return qsTr("exit %1").arg(s.exit_code)
-        return qsTr("signal %1").arg(s.signal)
+        if (s.signal !== null && s.signal !== undefined)
+            return qsTr("signal %1").arg(s.signal)
+        return "?"
     }
 
     padding: 16
     Component.onCompleted: refresh()
+    onVisibleChanged: if (visible) refresh()
 
     header: PageHeader {
         title: qsTr("Logs")
@@ -50,7 +53,7 @@ Page {
             delegate: ItemDelegate {
                 required property var modelData
                 width: ListView.view.width
-                text: qsTr("%1   %2   %3   %4").arg(new Date(modelData.started * 1000).toLocaleString())
+                text: qsTr("%1   %2   %3   %4").arg(new Date(modelData.started * 1000).toLocaleString(Qt.locale(), Locale.ShortFormat))
                       .arg(modelData.app).arg(modelData.runtime).arg(page.outcome(modelData))
                 onClicked: viewer.text = Backend.readTail(modelData.log, 1000)
             }

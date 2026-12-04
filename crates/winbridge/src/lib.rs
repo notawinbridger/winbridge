@@ -4,6 +4,7 @@
 pub mod analyze;
 pub mod config;
 pub mod desktop;
+pub mod kmod;
 pub mod launch;
 pub mod paths;
 pub mod prefix;

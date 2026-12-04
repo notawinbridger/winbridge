@@ -43,12 +43,13 @@ Dialog {
     modal: true
     standardButtons: Dialog.Ok | Dialog.Cancel
     width: Math.min(560, parent ? parent.width - 40 : 560)
+    height: Math.min(implicitHeight, parent ? parent.height - 40 : implicitHeight)
     anchors.centerIn: parent
     onAboutToShow: load()
 
     onAccepted: {
         const s = app.settings
-        const args = ["configure", app.id, "--json", "--name", nameField.text,
+        const args = ["configure", app.id, "--json", "--name=" + nameField.text,
                       "--runtime", runtimeBox.currentText,
                       "--sandbox", ["default", "on", "off"][sandboxBox.currentIndex], "--clear-args"]
         const env = textToMap(envArea.text)
@@ -66,94 +67,108 @@ Dialog {
         applyRequested(args)
     }
 
-    GridLayout {
+    // Scrolls when the window is too low for all fields (OK/Cancel stay visible).
+    ScrollView {
         anchors.fill: parent
-        columns: 2
-        columnSpacing: 12
-        rowSpacing: 8
+        contentWidth: availableWidth
 
-        Label { text: qsTr("Name") }
-        TextField { id: nameField; objectName: "nameField"; Layout.fillWidth: true }
+        GridLayout {
+            width: parent.width
+            columns: 2
+            columnSpacing: 12
+            rowSpacing: 8
 
-        Label { text: qsTr("Runtime") }
-        ComboBox {
-            id: runtimeBox
-            objectName: "runtimeBox"
-            Layout.fillWidth: true
-            model: ["auto"].concat(root.runtimeIds)
-        }
+            Label { text: qsTr("Name") }
+            TextField { id: nameField; objectName: "nameField"; Layout.fillWidth: true; Accessible.name: qsTr("Name") }
 
-        Label { text: qsTr("Sandbox") }
-        ComboBox {
-            id: sandboxBox
-            objectName: "sandboxBox"
-            Layout.fillWidth: true
-            model: [qsTr("Global default"), qsTr("On (no Z: drive, no home folders)"), qsTr("Off")]
-        }
-
-        Label { text: qsTr("Isolation") }
-        ComboBox {
-            id: isolationBox
-            objectName: "isolationBox"
-            Layout.fillWidth: true
-            model: [qsTr("Global default"), qsTr("None"), qsTr("bubblewrap (no access to home, own processes)")]
-        }
-
-        Label { text: qsTr("Network") }
-        ComboBox {
-            id: networkBox
-            objectName: "networkBox"
-            Layout.fillWidth: true
-            enabled: isolationBox.currentIndex !== 1
-            model: [qsTr("Global default"), qsTr("Allowed"), qsTr("Blocked (bubblewrap only)")]
-        }
-
-        Label { text: qsTr("Prefix") }
-        ComboBox {
-            id: shareBox
-            objectName: "shareBox"
-            Layout.fillWidth: true
-            model: [qsTr("Keep its own prefix")].concat(root.otherApps.map(a => qsTr("Share with %1").arg(a.name)))
-        }
-
-        Label { text: qsTr("Environment\n(KEY=VALUE per line)") }
-        TextArea {
-            id: envArea
-            objectName: "envArea"
-            Layout.fillWidth: true
-            Layout.preferredHeight: 70
-            font.family: "monospace"
-            placeholderText: "DXVK_HUD=fps"
-        }
-
-        Label { text: qsTr("DLL overrides\n(name=n|b|n,b|b,n|empty)") }
-        TextArea {
-            id: dllArea
-            objectName: "dllArea"
-            Layout.fillWidth: true
-            Layout.preferredHeight: 70
-            font.family: "monospace"
-            placeholderText: "d3dx9_43=n,b"
-        }
-
-        Label { text: qsTr("Redistributables") }
-        Button {
-            objectName: "redistButton"
-            text: qsTr("Install Visual C++ runtime (x64 + x86)")
-            ToolTip.visible: hovered
-            ToolTip.text: qsTr("Downloads Microsoft's installers, verifies their Authenticode signature, and installs them into this app's prefix")
-            onClicked: {
-                root.redistRequested(root.app.id)
-                root.close()
+            Label { text: qsTr("Runtime") }
+            ComboBox {
+                id: runtimeBox
+                objectName: "runtimeBox"
+                Accessible.name: qsTr("Runtime")
+                Layout.fillWidth: true
+                model: ["auto"].concat(root.runtimeIds)
             }
-        }
 
-        Label { text: qsTr("Arguments") }
-        TextField {
-            id: argsField
-            objectName: "argsField"
-            Layout.fillWidth: true
-            placeholderText: "-windowed"
+            Label { text: qsTr("Sandbox") }
+            ComboBox {
+                id: sandboxBox
+                objectName: "sandboxBox"
+                Accessible.name: qsTr("Sandbox")
+                Layout.fillWidth: true
+                model: [qsTr("Global default"), qsTr("On (no Z: drive, no home folders)"), qsTr("Off")]
+            }
+
+            Label { text: qsTr("Isolation") }
+            ComboBox {
+                id: isolationBox
+                objectName: "isolationBox"
+                Accessible.name: qsTr("Isolation")
+                Layout.fillWidth: true
+                model: [qsTr("Global default"), qsTr("None"), qsTr("bubblewrap (no access to home, own processes)")]
+            }
+
+            Label { text: qsTr("Network") }
+            ComboBox {
+                id: networkBox
+                objectName: "networkBox"
+                Accessible.name: qsTr("Network")
+                Layout.fillWidth: true
+                enabled: isolationBox.currentIndex !== 1
+                model: [qsTr("Global default"), qsTr("Allowed"), qsTr("Blocked (bubblewrap only)")]
+            }
+
+            Label { text: qsTr("Prefix") }
+            ComboBox {
+                id: shareBox
+                objectName: "shareBox"
+                Accessible.name: qsTr("Prefix")
+                Layout.fillWidth: true
+                model: [qsTr("Keep its own prefix")].concat(root.otherApps.map(a => qsTr("Share with %1").arg(a.name)))
+            }
+
+            Label { text: qsTr("Environment\n(KEY=VALUE per line)") }
+            TextArea {
+                id: envArea
+                objectName: "envArea"
+                Accessible.name: qsTr("Environment")
+                Layout.fillWidth: true
+                Layout.preferredHeight: 70
+                font.family: "monospace"
+                placeholderText: "DXVK_HUD=fps"
+            }
+
+            Label { text: qsTr("DLL overrides\n(name=n|b|n,b|b,n|empty)") }
+            TextArea {
+                id: dllArea
+                objectName: "dllArea"
+                Accessible.name: qsTr("DLL overrides")
+                Layout.fillWidth: true
+                Layout.preferredHeight: 70
+                font.family: "monospace"
+                placeholderText: "d3dx9_43=n,b"
+            }
+
+            Label { text: qsTr("Redistributables") }
+            Button {
+                objectName: "redistButton"
+                text: qsTr("Install Visual C++ runtime (x64 + x86)")
+                ToolTip.visible: hovered
+                ToolTip.text: qsTr("Downloads Microsoft's installers, verifies their Authenticode signature, and installs them into this app's prefix")
+                onClicked: {
+                    root.redistRequested(root.app.id)
+                    root.close()
+                }
+            }
+
+            Label { text: qsTr("Arguments") }
+            TextField {
+                id: argsField
+                objectName: "argsField"
+                Accessible.name: qsTr("Arguments")
+                Layout.fillWidth: true
+                placeholderText: "-windowed"
+            }
         }
     }
 }

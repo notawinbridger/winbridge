@@ -46,6 +46,10 @@ fn parse(bytes: &[u8]) -> Result<Vec<Profile>> {
 fn store(paths: &Paths, profiles: &[Profile], force: bool) -> Result<Vec<PathBuf>> {
     let dir = paths.profiles_dir();
     let targets: Vec<PathBuf> = profiles.iter().map(|p| dir.join(format!("{}.json", slug(&p.name)))).collect();
+    let mut seen = std::collections::HashSet::new();
+    if let Some(t) = targets.iter().find(|t| !seen.insert(*t)) {
+        return bail(format!("two profiles would both be stored as {}; give them distinct names", t.display()));
+    }
     if !force {
         if let Some(t) = targets.iter().find(|t| t.exists()) {
             return bail(format!("{} already exists (use --force to replace)", t.display()));
@@ -121,7 +125,8 @@ pub fn import(paths: &Paths, url: &str, trust: Trust, force: bool) -> Result<Vec
                 return bail(format!("keyring {} not found", keyring.display()));
             }
             let sig = fetch(sig_url)?;
-            let tmp = std::env::temp_dir().join(format!("wb-profile-{}", std::process::id()));
+            // Not a predictable name in shared /tmp: another user could plant links there.
+            let tmp = paths.cache.join(format!("profile-import-{}", std::process::id()));
             std::fs::create_dir_all(&tmp)?;
             std::fs::write(tmp.join("data"), &data)?;
             std::fs::write(tmp.join("data.sig"), &sig)?;
@@ -197,6 +202,48 @@ mod tests {
         let _ = Command::new("gpgconf").arg("--homedir").arg(&g).args(["--kill", "all"]).status();
         let _ = std::fs::remove_dir_all(&g);
         std::fs::remove_dir_all(p.config.parent().unwrap()).unwrap();
+    }
+
+    /// Another local user can pre-create a predictable directory in /tmp; the
+    /// downloaded data must never be written through links planted there.
+    #[test]
+    fn signed_import_does_not_write_through_planted_tmp_links() {
+        if crate::util::which("gpgv").is_none() {
+            return;
+        }
+        let p = tmp_paths();
+        std::fs::create_dir_all(&p.cache).unwrap();
+        let victim = p.cache.join("victim");
+        std::fs::write(&victim, b"precious").unwrap();
+        let planted = std::env::temp_dir().join(format!("wb-profile-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&planted);
+        std::fs::create_dir_all(&planted).unwrap();
+        std::os::unix::fs::symlink(&victim, planted.join("data")).unwrap();
+        let bundle = p.cache.join("bundle.json");
+        std::fs::write(&bundle, br#"{"name":"X","exe_name":"x.exe"}"#).unwrap();
+        let ring = p.cache.join("ring.gpg");
+        std::fs::write(&ring, b"").unwrap();
+        let sig = p.cache.join("bundle.json.sig");
+        std::fs::write(&sig, b"x").unwrap();
+        let r = import(&p, bundle.to_str().unwrap(), Trust::Signature { sig_url: sig.to_str().unwrap(), keyring: &ring }, false);
+        let after = std::fs::read(&victim).unwrap();
+        let _ = std::fs::remove_dir_all(&planted);
+        std::fs::remove_dir_all(p.config.parent().unwrap()).unwrap();
+        assert!(r.is_err(), "bad signature must be refused");
+        assert_eq!(after, b"precious", "import wrote through a link planted in /tmp");
+    }
+
+    #[test]
+    fn profiles_with_the_same_file_name_are_not_silently_dropped() {
+        let p = tmp_paths();
+        std::fs::create_dir_all(&p.cache).unwrap();
+        let f = p.cache.join("two.json");
+        // Both names map to my-game.json.
+        std::fs::write(&f, br#"[{"name":"My Game","exe_name":"a.exe"},{"name":"my game!","exe_name":"b.exe"}]"#).unwrap();
+        let r = add(&p, &f, false);
+        let stored = load_profiles(&p).map(|v| v.len()).unwrap_or(0);
+        std::fs::remove_dir_all(p.config.parent().unwrap()).unwrap();
+        assert!(r.is_err(), "reported {r:?} but only {stored} profile file was written");
     }
 
     #[test]

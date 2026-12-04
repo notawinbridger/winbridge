@@ -58,26 +58,52 @@ pub fn absolute(p: &Path) -> Result<PathBuf> {
     p.canonicalize().ctx(|| format!("{}", p.display()))
 }
 
+/// Why `path` cannot be started as a program, or `None` if it can (PE executable or .msi).
+pub fn refusal(path: &Path, kind: &FileKind) -> Option<String> {
+    let p = path.display();
+    match kind {
+        FileKind::Pe(pe) if !pe.subsystem.is_user_mode() => Some(format!(
+            "{p} is a {} image ({}), not a Windows application; it cannot run in user space",
+            pe.subsystem.as_str(),
+            if pe.is_dll { "DLL" } else { "executable" }
+        )),
+        FileKind::Pe(pe) if pe.is_dll => Some(format!(
+            "{p} is a Windows DLL (library), not a program; it is loaded by the program that needs it. Inspect it with: winbridge inspect {p}"
+        )),
+        FileKind::Pe(_) | FileKind::Msi => None,
+        FileKind::Dos => Some(format!(
+            "{p} starts with MZ but has no PE header: a 16-bit DOS program (or a damaged file). Wine cannot run it; use DOSBox"
+        )),
+        FileKind::Other => Some(format!("{p} is not a Windows program")),
+    }
+}
+
+/// What the `winbridge-exec` entry point (binfmt_misc or the kernel module) does with a file.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ExecAction {
+    Run,
+    /// `.msi` packages are always installers.
+    Install,
+    /// Exit code 126 ("cannot execute") with this message.
+    Refuse(String),
+}
+
+pub fn exec_action(path: &Path, kind: &FileKind) -> ExecAction {
+    match (kind, refusal(path, kind)) {
+        (_, Some(m)) => ExecAction::Refuse(m),
+        (FileKind::Msi, None) => ExecAction::Install,
+        _ => ExecAction::Run,
+    }
+}
+
 fn pe_of(path: &Path) -> Result<(FileKind, Option<PeInfo>)> {
     let kind = analyze::classify(path)?;
+    if let Some(m) = refusal(path, &kind) {
+        return bail(m);
+    }
     let pe = match &kind {
-        FileKind::Pe(pe) => {
-            if !pe.subsystem.is_user_mode() {
-                return bail(format!(
-                    "{} is a {} image ({}), not a Windows application; it cannot run in user space",
-                    path.display(),
-                    pe.subsystem.as_str(),
-                    if pe.is_dll { "DLL" } else { "executable" }
-                ));
-            }
-            if pe.is_dll {
-                return bail(format!("{} is a DLL, not a program", path.display()));
-            }
-            Some((**pe).clone())
-        }
-        FileKind::Msi => None,
-        FileKind::Dos => return bail(format!("{} is a 16-bit DOS program; Wine cannot run it. Use DOSBox", path.display())),
-        FileKind::Other => return bail(format!("{} is not a Windows program", path.display())),
+        FileKind::Pe(pe) => Some((**pe).clone()),
+        _ => None,
     };
     Ok((kind, pe))
 }
@@ -116,7 +142,8 @@ impl Log {
         let dir = paths.logs().join(app_id);
         std::fs::create_dir_all(&dir).ctx(|| format!("creating {}", dir.display()))?;
         let path = dir.join(format!("{}.log", file_time(started)));
-        let file = File::create(&path).ctx(|| format!("creating {}", path.display()))?;
+        // Append: a second run started in the same second must not truncate the first one's log.
+        let file = std::fs::OpenOptions::new().create(true).append(true).open(&path).ctx(|| format!("creating {}", path.display()))?;
         Ok(Log { file: Arc::new(Mutex::new(file)), path })
     }
     fn line(&self, s: &str) {
@@ -259,28 +286,40 @@ fn term_signals() -> libc::sigset_t {
     }
 }
 
+/// The run in progress in this process (paths, app ID, confined); `None` between runs.
+static CURRENT_RUN: Mutex<Option<(Paths, String, bool)>> = Mutex::new(None);
+
+fn set_current_run(run: Option<(Paths, String, bool)>) {
+    *CURRENT_RUN.lock().unwrap_or_else(|e| e.into_inner()) = run;
+}
+
 /// Block the termination signals in this process and handle them on a thread
-/// with `sigwait` (no async-signal-safety constraints). While the run lasts a
-/// signal stops the program; after it ended, the signal exits WinBridge as usual.
-fn forward_signals(paths: &Paths, app_id: &str, confined: bool, done: std::sync::Arc<std::sync::atomic::AtomicBool>) {
+/// with `sigwait` (no async-signal-safety constraints). While a run lasts a
+/// signal stops the program; between runs, the signal exits WinBridge as usual.
+fn forward_signals(paths: &Paths, app_id: &str, confined: bool) {
+    set_current_run(Some((paths.clone(), app_id.to_string(), confined)));
     let set = term_signals();
     // SAFETY: changes only this thread's mask; threads spawned later inherit it.
     unsafe { libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut()) };
-    let paths = paths.clone();
-    let app_id = app_id.to_string();
-    std::thread::spawn(move || loop {
-        let mut sig: libc::c_int = 0;
-        // SAFETY: set is a valid, initialised sigset; sig is a valid out pointer.
-        if unsafe { libc::sigwait(&set, &mut sig) } != 0 {
-            return;
-        }
-        if done.load(std::sync::atomic::Ordering::SeqCst) {
-            std::process::exit(128 + sig);
-        }
-        if sig == libc::SIGINT && !confined {
-            continue;
-        }
-        let _ = stop(&paths, &app_id);
+    // One waiter per process: with several runs in one process (`redist install app a b`),
+    // a waiter left over from an earlier run would take signals meant for the current one.
+    static WAITER: std::sync::Once = std::sync::Once::new();
+    WAITER.call_once(|| {
+        std::thread::spawn(move || loop {
+            let mut sig: libc::c_int = 0;
+            // SAFETY: set is a valid, initialised sigset; sig is a valid out pointer.
+            if unsafe { libc::sigwait(&set, &mut sig) } != 0 {
+                return;
+            }
+            let run = CURRENT_RUN.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            match run {
+                None => std::process::exit(128 + sig),
+                Some((_, _, false)) if sig == libc::SIGINT => continue,
+                Some((paths, app_id, _)) => {
+                    let _ = stop(&paths, &app_id);
+                }
+            }
+        });
     });
 }
 
@@ -406,16 +445,15 @@ fn supervise(
     cmd.stdin(if interactive { Stdio::inherit() } else { Stdio::null() });
     cmd.stdout(if console { Stdio::inherit() } else { Stdio::piped() });
     cmd.stderr(Stdio::piped());
-    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    forward_signals(paths, &app.id, confined, done.clone());
+    forward_signals(paths, &app.id, confined);
     // Marks the run as over however supervise() returns (success or error).
-    struct RunOver(std::sync::Arc<std::sync::atomic::AtomicBool>);
+    struct RunOver;
     impl Drop for RunOver {
         fn drop(&mut self) {
-            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+            set_current_run(None);
         }
     }
-    let _over = RunOver(done.clone());
+    let _over = RunOver;
     // The child must not inherit our blocked mask.
     // SAFETY: sigemptyset/sigprocmask are async-signal-safe, as pre_exec requires.
     unsafe {
@@ -428,13 +466,17 @@ fn supervise(
         });
     }
     let mut child = cmd.spawn().ctx(|| format!("starting {}", cmd.get_program().to_string_lossy()))?;
+    // Confined: bwrap, which lives until the in-sandbox wait ends and is what `stop` kills.
+    // Unconfined: this process, so the run stays visible (and stoppable) during `wineserver -w`
+    // after the started program itself has exited.
+    let pid = if confined { child.id() } else { std::process::id() };
     let _running = RunFile::create(paths, &app.id, Running {
-        pid: child.id(),
+        pid,
         confined,
         runtime: rt.id.clone(),
         wineprefix: wineprefix.clone(),
         started: now(),
-        start_ticks: proc_start(child.id()).unwrap_or(0),
+        start_ticks: proc_start(pid).unwrap_or(0),
     });
     let mut pumps = Vec::new();
     if let Some(out) = child.stdout.take() {
@@ -449,8 +491,12 @@ fn supervise(
         log.line("waiting for remaining processes in the prefix (wineserver -w)");
         prefix::wait_server(rt, &wineprefix, &cfg.wine_debug);
     }
-    for p in pumps {
-        let _ = p.join();
+    // With --no-wait, prefix processes (services.exe, explorer.exe, the program's children)
+    // still hold the pipes; joining would wait for them after all.
+    if wait_all || confined {
+        for p in pumps {
+            let _ = p.join();
+        }
     }
     use std::os::unix::process::ExitStatusExt;
     Ok((status.code(), status.signal()))
@@ -732,6 +778,59 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// Helper for `signals_reach_the_current_run_after_an_earlier_one` (it signals its own process).
+    #[test]
+    #[ignore = "helper, run in a child process"]
+    fn signal_child() {
+        if std::env::var_os("WB_SIGNAL_CHILD").is_none() {
+            return;
+        }
+        let r = std::env::temp_dir().join(format!("wb-sig-{}", std::process::id()));
+        let p = Paths { config: r.join("c"), data: r.join("d"), state: r.join("s"), cache: r.join("k") };
+        // `redist install app a b`: the first run is over, the second (unconfined) is in progress,
+        // so Ctrl-C belongs to the program and must not end WinBridge.
+        forward_signals(&p, "first", false);
+        set_current_run(None);
+        forward_signals(&p, "second", false);
+        for _ in 0..40 {
+            unsafe { libc::kill(libc::getpid(), libc::SIGINT) };
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        println!("survived");
+    }
+
+    #[test]
+    fn signals_reach_the_current_run_after_an_earlier_one() {
+        let mut c = Command::new(std::env::current_exe().unwrap());
+        c.args(["--exact", "launch::tests::signal_child", "--ignored", "--nocapture"]).env("WB_SIGNAL_CHILD", "1");
+        // The test harness's own threads must block the signals too, as every thread of winbridge does.
+        let set = term_signals();
+        // SAFETY: sigprocmask is async-signal-safe; set is a plain copied value.
+        unsafe {
+            use std::os::unix::process::CommandExt;
+            c.pre_exec(move || {
+                libc::sigprocmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+                Ok(())
+            });
+        }
+        let o = c.output().unwrap();
+        let out = String::from_utf8_lossy(&o.stdout);
+        assert!(o.status.success() && out.contains("survived"), "{:?}\n{out}", o.status);
+    }
+
+    #[test]
+    fn logs_of_runs_started_in_the_same_second_are_kept() {
+        let r = std::env::temp_dir().join(format!("wb-log-{}", std::process::id()));
+        let p = Paths { config: r.join("c"), data: r.join("d"), state: r.join("s"), cache: r.join("k") };
+        let a = Log::open(&p, "app", 1_000_000).unwrap();
+        a.line("first run");
+        let b = Log::open(&p, "app", 1_000_000).unwrap();
+        b.line("second run");
+        let text = std::fs::read_to_string(&a.path).unwrap();
+        std::fs::remove_dir_all(&r).unwrap();
+        assert!(text.contains("first run") && text.contains("second run"), "{text}");
+    }
+
     #[test]
     fn desktop_text_strips_control() {
         assert_eq!(desktop_text("a\nb\\c"), "ab\\\\c");
@@ -749,5 +848,36 @@ mod tests {
     #[test]
     fn probe_is_valid() {
         assert_eq!(installer_probe().arch, winbridge_pe::Arch::X86_64);
+    }
+
+    #[test]
+    fn exec_actions() {
+        let dir = std::env::temp_dir().join(format!("wb-exec-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let action = |name: &str, bytes: &[u8]| {
+            let p = dir.join(name);
+            std::fs::write(&p, bytes).unwrap();
+            exec_action(&p, &analyze::classify(&p).unwrap())
+        };
+        let mut msi = vec![0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1];
+        msi.resize(512, 0);
+        assert_eq!(action("setup.msi", &msi), ExecAction::Install);
+        let mut dos = vec![0u8; 128];
+        dos[..2].copy_from_slice(b"MZ");
+        dos[0x3c] = 0x40;
+        assert!(matches!(action("game.exe", &dos), ExecAction::Refuse(m) if m.contains("DOS")));
+        assert!(matches!(action("notes.txt", b"hello"), ExecAction::Refuse(m) if m.contains("not a Windows program")));
+        for (dll, exe) in [("x86_64-windows/kernelbase.dll", "x86_64-windows/cmd.exe"), ("i386-windows/kernelbase.dll", "i386-windows/cmd.exe")] {
+            let (dll, exe) = (Path::new("/usr/lib/wine").join(dll), Path::new("/usr/lib/wine").join(exe));
+            if !dll.exists() || !exe.exists() {
+                continue; // Wine not installed
+            }
+            match exec_action(&dll, &analyze::classify(&dll).unwrap()) {
+                ExecAction::Refuse(m) => assert!(m.contains("Windows DLL") && m.contains("winbridge inspect"), "{m}"),
+                other => panic!("{other:?}"),
+            }
+            assert_eq!(exec_action(&exe, &analyze::classify(&exe).unwrap()), ExecAction::Run);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

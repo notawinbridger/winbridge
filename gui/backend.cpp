@@ -30,17 +30,23 @@ void Backend::call(const QStringList &args, const QJSValue &callback, const QJSV
     auto err = std::make_shared<QString>();
     ++m_busy;
     emit busyChanged();
-    connect(proc, &QProcess::readyReadStandardError, this, [proc, err, onOutput]() mutable {
+    // QJSValue::call() swallows exceptions (e.g. JSON.parse on unexpected output); log them.
+    const QString what = args.join(u' ');
+    const auto check = [what](const QJSValue &result) {
+        if (result.isError())
+            qWarning().noquote() << "winbridge" << what << "callback failed:" << result.toString();
+    };
+    connect(proc, &QProcess::readyReadStandardError, this, [proc, err, onOutput, check]() mutable {
         const QString chunk = QString::fromUtf8(proc->readAllStandardError());
         err->append(chunk);
         if (onOutput.isCallable())
-            onOutput.call({QJSValue(chunk)});
+            check(onOutput.call({QJSValue(chunk)}));
     });
-    connect(proc, &QProcess::finished, this, [this, proc, err, callback](int code, QProcess::ExitStatus status) mutable {
+    connect(proc, &QProcess::finished, this, [this, proc, err, callback, check](int code, QProcess::ExitStatus status) mutable {
         err->append(QString::fromUtf8(proc->readAllStandardError()));
         const QString out = QString::fromUtf8(proc->readAllStandardOutput());
         if (callback.isCallable())
-            callback.call({QJSValue(status == QProcess::NormalExit ? code : -1), QJSValue(out), QJSValue(*err)});
+            check(callback.call({QJSValue(status == QProcess::NormalExit ? code : -1), QJSValue(out), QJSValue(*err)}));
         proc->deleteLater();
         --m_busy;
         emit busyChanged();

@@ -45,6 +45,7 @@ because it also applies to direct Linux system calls.
 | processes | own PID namespace; cannot see or signal your other processes |
 | network | shared by default; `--network off` leaves only loopback |
 | terminal | `--new-session` blocks keystroke injection (TIOCSTI) |
+| environment | filtered: locale, display/audio, Wine/Proton/DXVK/VKD3D and GPU driver variables pass; tokens, API keys, `SSH_AUTH_SOCK`, D-Bus addresses do not (`sandbox::env_allowed`). Per-app `env` settings are always passed |
 
 Each guarantee in this table is covered by a test that runs real commands
 inside the same sandbox (`crates/winbridge/src/sandbox.rs`): home is empty,

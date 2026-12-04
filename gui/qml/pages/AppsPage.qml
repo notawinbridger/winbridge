@@ -12,23 +12,32 @@ Page {
     property var runtimeIds: []
     property string message: ""
     property var pendingRemove: null
+    property string listJson: ""
 
     signal showLogs(string appId)
 
     function refresh() {
+        // Reassigning an unchanged model would rebuild the list (scroll position, focus) on every poll.
         Backend.call(["list", "--json"], (code, out, err) => {
-            if (code === 0)
+            if (code !== 0) {
+                page.message = err.trim()
+            } else if (out !== page.listJson) {
                 page.apps = JSON.parse(out)
-            else
-                page.message = err
+                page.listJson = out
+            }
         })
         Backend.call(["runtimes", "--json"], (code, out) => {
-            if (code === 0)
-                page.runtimeIds = JSON.parse(out).map(r => r.id)
+            if (code !== 0)
+                return
+            const ids = JSON.parse(out).map(r => r.id)
+            if (ids.join("\n") !== page.runtimeIds.join("\n"))
+                page.runtimeIds = ids
         })
     }
-    function report(code, err, okText) {
-        page.message = code === 0 ? okText : err.trim()
+    // Some failures (e.g. `redist install`) are reported on stdout with an empty stderr.
+    function report(code, out, err, okText) {
+        page.message = code === 0 ? (okText || out.trim())
+                                  : (err.trim() || out.trim() || qsTr("Failed (exit %1)").arg(code))
         refresh()
     }
 
@@ -75,11 +84,11 @@ Page {
             spacing: 4
             delegate: AppDelegate {
                 onRunRequested: {
-                    if (Backend.launch(["run", "--app", app.id]))
-                        page.message = qsTr("Started %1").arg(app.name)
+                    page.message = Backend.launch(["run", "--app", app.id])
+                                   ? qsTr("Started %1").arg(app.name) : qsTr("Could not start winbridge")
                     refreshTimer.restart()
                 }
-                onStopRequested: Backend.call(["stop", app.id], (code, out, err) => page.report(code, err, out.trim()))
+                onStopRequested: Backend.call(["stop", app.id], (code, out, err) => page.report(code, out, err))
                 onSettingsRequested: {
                     settingsDialog.app = app
                     settingsDialog.open()
@@ -97,11 +106,11 @@ Page {
         id: settingsDialog
         runtimeIds: page.runtimeIds
         apps: page.apps
-        onApplyRequested: args => Backend.call(args, (code, out, err) => page.report(code, err, qsTr("Settings saved")))
+        onApplyRequested: args => Backend.call(args, (code, out, err) => page.report(code, out, err, qsTr("Settings saved")))
         onRedistRequested: appId => {
             page.message = qsTr("Downloading and verifying the Visual C++ runtime…")
             Backend.call(["redist", "install", appId, "vcrun-x64", "vcrun-x86"],
-                         (code, out, err) => page.report(code, err, out.trim()))
+                         (code, out, err) => page.report(code, out, err))
         }
     }
 
@@ -118,7 +127,7 @@ Page {
             wrapMode: Text.Wrap
         }
         onAccepted: Backend.call(["remove", page.pendingRemove.id, "--yes"],
-                                 (code, out, err) => page.report(code, err, qsTr("Removed")))
+                                 (code, out, err) => page.report(code, out, err, qsTr("Removed")))
     }
 
     FileDialog {
@@ -128,7 +137,7 @@ Page {
         onAccepted: {
             page.message = qsTr("Installing… the installer window will open")
             Backend.call(["install", Backend.localPath(selectedFile)],
-                         (code, out, err) => page.report(code, err, out.trim()))
+                         (code, out, err) => page.report(code, out, err))
         }
     }
 
@@ -137,8 +146,8 @@ Page {
         title: qsTr("Choose a Windows program")
         nameFilters: [qsTr("Windows programs (*.exe *.msi *.EXE *.MSI)"), qsTr("All files (*)")]
         onAccepted: {
-            if (Backend.launch(["run", Backend.localPath(selectedFile)]))
-                page.message = qsTr("Started %1").arg(Backend.localPath(selectedFile))
+            page.message = Backend.launch(["run", Backend.localPath(selectedFile)])
+                           ? qsTr("Started %1").arg(Backend.localPath(selectedFile)) : qsTr("Could not start winbridge")
             refreshTimer.start()
         }
     }

@@ -725,6 +725,46 @@ mod tests {
         }
     }
 
+    /// Random byte mutations of real Wine PE files (headers, tables, resources): never panic.
+    #[test]
+    fn mutated_wine_binaries_never_panic() {
+        let mut files: Vec<std::path::PathBuf> = ["/usr/lib/wine/x86_64-windows", "/usr/lib/wine/i386-windows"]
+            .iter()
+            .filter_map(|d| std::fs::read_dir(d).ok())
+            .flat_map(|rd| rd.flatten().map(|e| e.path()))
+            .filter(|p| std::fs::metadata(p).is_ok_and(|m| m.len() < 512 * 1024))
+            .collect();
+        files.sort();
+        let step = (files.len() / 24).max(1);
+        let iters: usize = std::env::var("WB_FUZZ_ITERS").ok().and_then(|v| v.parse().ok()).unwrap_or(10);
+        let mut x: u64 = 0x2545f4914f6cdd1d;
+        let mut rnd = || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        for path in files.iter().step_by(step) {
+            let good = std::fs::read(path).unwrap();
+            for _ in 0..iters {
+                let mut b = good.clone();
+                for _ in 0..1 + rnd() % 16 {
+                    // Half the mutations hit the first 4 KiB (headers, section table).
+                    let r = rnd();
+                    let span = if r & 1 == 0 { b.len().min(4096) } else { b.len() };
+                    let i = (r >> 1) as usize % span;
+                    b[i] = (rnd() >> 24) as u8;
+                }
+                if rnd() % 8 == 0 {
+                    b.truncate(rnd() as usize % b.len());
+                }
+                if let Ok(pe) = parse(&b[..]) {
+                    let _ = extract_icon(&b[..], &pe);
+                }
+            }
+        }
+    }
+
     #[test]
     fn real_wine_binaries_if_present() {
         for (path, arch) in [

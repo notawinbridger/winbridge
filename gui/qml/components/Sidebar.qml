@@ -35,6 +35,7 @@ Rectangle {
             Layout.fillWidth: true
             Layout.fillHeight: true
             focus: true
+            activeFocusOnTab: true
             keyNavigationEnabled: true
             model: [qsTr("Applications"), qsTr("Inspect"), qsTr("Runtimes"), qsTr("Profiles"), qsTr("Logs"), qsTr("System"), qsTr("Settings")]
             delegate: ItemDelegate {

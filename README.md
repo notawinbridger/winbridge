@@ -22,7 +22,7 @@ For system recovery see [RECOVERY.md](RECOVERY.md) (a template: save a filled-in
   for missing redistributables.
 - `list`, `runtimes`, `configure`, `logs`, `doctor`, `remove`, `update`
   (package update check, verified GE-Proton download), `backup`, `restore`,
-  `recovery`, `integrate` (binfmt_misc handler).
+  `recovery`, `integrate` (binfmt_misc handler), `kmod` (optional kernel module).
 - `winbridge-exec` mode: the binfmt_misc entry point used for `./program.exe`
   (enabled and verified on the development machine).
 - Double-click: `winbridge integrate --desktop on` makes `.exe`/`.msi` files
@@ -82,6 +82,58 @@ sudo /usr/local/bin/winbridge integrate --enable
 winbridge doctor
 ```
 
+### Optional kernel module (since 0.7.0)
+
+`kmod/` contains `winbridge_binfmt`, an out-of-tree kernel module. It
+recognises PE programs and DLLs, and `.msi` packages, when they are executed,
+and hands them to `winbridge-exec`. It is not required. It adds exact
+recognition in the kernel, and `./setup.msi` support (binfmt_misc only sees
+`MZ`). It does not run Windows code natively: programs still run in Wine. The
+costs are a tainted kernel (out of tree, unsigned), a DKMS rebuild for every
+kernel, and the risk that a module bug crashes the system. Read
+[docs/kernel-integration.md](docs/kernel-integration.md) before installing it.
+Keep the binfmt_misc rule above enabled: it is the fallback when the module
+is not loaded.
+
+Needs `dkms` and the headers of each kernel (`linux-headers`,
+`linux-lts-headers`), a verified backup of the running kernel, and no kernel
+lockdown or signature enforcement:
+
+```sh
+winbridge kmod status                 # state, DKMS builds per kernel, taint, lockdown
+sudo winbridge backup                 # required before installing
+winbridge kmod install                # dry run: prints every command and file
+sudo winbridge kmod install --apply   # DKMS build for each kernel with headers, autoload, modprobe
+```
+
+Uninstall (running it again is safe):
+
+```sh
+winbridge kmod remove                 # dry run
+sudo winbridge kmod remove --apply    # modprobe -r, dkms remove --all, delete sources and autoload file
+```
+
+Other distributions, or without Rust: the single-file installer. Download it,
+read it (it runs as root), then run it:
+
+```sh
+curl -fLO https://raw.githubusercontent.com/notawinbridger/winbridge/main/kmod/winbridge-kmod-installer.sh
+less winbridge-kmod-installer.sh
+sudo sh winbridge-kmod-installer.sh
+```
+
+The installer is
+`kmod/winbridge-kmod-installer.sh` (`sudo sh winbridge-kmod-installer.sh`,
+`... uninstall`, `... status`). It also builds and installs WinBridge from
+its git repository (as your user, not root), and uses DKMS when available.
+With `--no-winbridge` it installs only the module, which then starts
+programs with plain Wine. Supported: Arch, Debian, Ubuntu, Linux Mint,
+Fedora, RHEL-likes, openSUSE, Alpine, Void (tested on Arch). See
+[docs/kernel-integration.md](docs/kernel-integration.md).
+
+Recovery without WinBridge, including `module_blacklist=winbridge_binfmt` at
+boot: [RECOVERY.md](RECOVERY.md), section 5.
+
 ## Usage
 
 ```sh
@@ -109,6 +161,7 @@ Most read commands take `--json` (for scripts and the GUI).
 | `~/.local/share/winbridge/runtimes/` | runtimes downloaded by WinBridge |
 | `~/.local/state/winbridge/logs/<id>/` | one log per run; `history.jsonl` |
 | `/var/backups/winbridge-kernel-backup/` | kernel/boot backups (root) |
+| `/usr/src/winbridge-binfmt-0.7.0/`, `/etc/modules-load.d/winbridge.conf` | kernel module sources (DKMS) and autoload (root, `winbridge kmod install --apply`) |
 
 `WINBRIDGE_HOME=/some/dir` keeps everything under one directory (tests, portable use).
 

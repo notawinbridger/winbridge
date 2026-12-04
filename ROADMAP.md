@@ -52,5 +52,9 @@
 - [x] Missing shared libraries of a runtime are detected (`doctor`, and after `update --wine`)
 
 ## Research track (no system changes without approval)
-- [ ] Kernel: re-evaluate a PE recognition module only if binfmt_misc proves insufficient
-      (see docs/kernel-integration.md); would be built for a separate test kernel, never the default
+- [x] Kernel: optional PE/MSI recognition module `winbridge_binfmt` (`kmod/`, DKMS) with
+      `winbridge kmod status|install|remove` (dry run by default, `--apply` as root, backup required).
+      It only dispatches to `winbridge-exec`; Windows code still runs in Wine.
+      binfmt_misc stays as the fallback (docs/kernel-integration.md)
+- [ ] Kernel module: run `kmod install --apply` on the development machine (needs approval) and confirm
+      the taint flags, the DKMS rebuild after a kernel update, and `./setup.msi`

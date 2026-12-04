@@ -205,15 +205,16 @@ pub fn confirm(question: &str) -> bool {
 }
 
 /// Case-insensitive lookup of `name` inside `dir` (Windows file names are case-insensitive).
+/// Only regular files count: callers open the result, and opening a FIFO would block.
 pub fn find_ci(dir: &Path, name: &str) -> Option<PathBuf> {
     let direct = dir.join(name);
-    if direct.exists() {
+    if direct.is_file() {
         return Some(direct);
     }
     std::fs::read_dir(dir)
         .ok()?
         .flatten()
-        .find(|e| e.file_name().to_string_lossy().eq_ignore_ascii_case(name))
+        .find(|e| e.file_name().to_string_lossy().eq_ignore_ascii_case(name) && e.path().is_file())
         .map(|e| e.path())
 }
 

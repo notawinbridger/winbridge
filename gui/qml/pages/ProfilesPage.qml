@@ -20,7 +20,7 @@ Page {
         })
     }
     function report(code, out, err) {
-        page.message = code === 0 ? out.trim() : err.trim()
+        page.message = code === 0 ? out.trim() : (err.trim() || out.trim() || qsTr("Failed (exit %1)").arg(code))
         refresh()
     }
 
@@ -92,7 +92,7 @@ Page {
                     }
                     Button {
                         text: qsTr("Remove")
-                        onClicked: Backend.call(["profiles", "remove", row.prof.name], (code, out, err) => page.report(code, out, err))
+                        onClicked: Backend.call(["profiles", "remove", "--", row.prof.name], (code, out, err) => page.report(code, out, err))
                     }
                 }
             }

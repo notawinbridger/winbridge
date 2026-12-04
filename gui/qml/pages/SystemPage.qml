@@ -9,6 +9,7 @@ Page {
 
     property var checks: []
     property var integration: null
+    property var kmod: null
     property var backups: []
     property string recovery: ""
     property string message: ""
@@ -21,6 +22,10 @@ Page {
         Backend.call(["integrate", "--json"], (code, out) => {
             if (code === 0)
                 page.integration = JSON.parse(out)
+        })
+        Backend.call(["kmod", "status", "--json"], (code, out) => {
+            if (code === 0)
+                page.kmod = JSON.parse(out)
         })
         Backend.call(["backup", "--list", "--json"], (code, out) => {
             if (code === 0)
@@ -76,10 +81,29 @@ Page {
                 StatusBadge { level: page.integration && page.integration.binfmt_registered ? "ok" : "warn" }
                 Label { text: qsTr("Loaded at boot") }
                 StatusBadge { level: page.integration && page.integration.binfmt_persistent ? "ok" : "warn" }
+                Label { text: qsTr("Kernel module") }
+                Label {
+                    objectName: "kmodLabel"
+                    Layout.fillWidth: true
+                    wrapMode: Text.Wrap
+                    text: !page.kmod ? qsTr("unknown")
+                          : page.kmod.loaded ? qsTr("%1 %2 loaded").arg(page.kmod.module).arg(page.kmod.version)
+                          : page.kmod.dkms_installed ? qsTr("%1 installed, not loaded").arg(page.kmod.module)
+                          : qsTr("not installed (optional; the binfmt rule handles .exe files)")
+                }
+                Label { text: qsTr("Kernel tainted") }
+                Label {
+                    Layout.fillWidth: true
+                    wrapMode: Text.Wrap
+                    text: !page.kmod || page.kmod.tainted === null ? qsTr("unknown")
+                          : page.kmod.tainted === 0 ? qsTr("no")
+                          : qsTr("%1 [%2]").arg(page.kmod.tainted).arg(page.kmod.taint_flags)
+                }
                 Label { text: qsTr("binfmt rule") }
                 Label { text: page.integration ? page.integration.rule : ""; font.family: "monospace" }
                 Label { text: qsTr("Double-click .exe/.msi") }
                 Switch {
+                    Accessible.name: qsTr("Double-click .exe/.msi")
                     checked: page.integration ? page.integration.desktop_file : false
                     onToggled: Backend.call(["integrate", "--desktop", checked ? "on" : "off"], (code, out, err) => {
                         page.message = code === 0 ? qsTr("Desktop association updated") : err.trim()

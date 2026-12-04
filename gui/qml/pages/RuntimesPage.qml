@@ -9,10 +9,14 @@ Page {
 
     property var runtimes: []
     property var wineVersions: []
+    // One download/removal at a time: concurrent runs would share the same download and staging files.
+    property bool working: false
 
     function run(args, intro) {
+        page.working = true
         output.text = intro + "\n"
         Backend.call(args, (code, out, err) => {
+            page.working = false
             output.append(out + (code === 0 ? "" : qsTr("\nFailed (exit %1)").arg(code)))
             page.refresh()
         }, chunk => output.append(chunk))
@@ -34,24 +38,19 @@ Page {
         title: qsTr("Runtimes")
         Button {
             text: qsTr("Check for updates")
-            onClicked: {
-                output.text = qsTr("Checking…\n")
-                Backend.call(["update"], (code, out, err) => output.text = out + err)
-            }
+            enabled: !page.working
+            onClicked: page.run(["update"], qsTr("Checking…"))
         }
         Button {
             text: qsTr("Clean up unused")
+            enabled: !page.working
             onClicked: page.run(["runtimes", "--gc", "--yes"], qsTr("Removing WinBridge runtimes nothing uses…"))
         }
         Button {
+            objectName: "geButton"
             text: qsTr("Install latest GE-Proton")
-            onClicked: {
-                output.text = qsTr("Downloading GE-Proton (about 600 MB); the checksum is verified before unpacking.\n")
-                Backend.call(["update", "--proton-ge"], (code, out, err) => {
-                    output.append(code === 0 ? out : qsTr("\nFailed (exit %1)").arg(code))
-                    page.refresh()
-                }, chunk => output.append(chunk))
-            }
+            enabled: !page.working
+            onClicked: page.run(["update", "--proton-ge"], qsTr("Downloading GE-Proton (about 600 MB); the checksum is verified before unpacking."))
         }
         Button {
             text: qsTr("Refresh")
@@ -85,6 +84,7 @@ Page {
                     }
                     Button {
                         visible: row.modelData.source === "winbridge"
+                        enabled: !page.working
                         text: qsTr("Remove")
                         onClicked: page.run(["runtimes", "--remove", row.modelData.id, "--yes"], qsTr("Removing %1…").arg(row.modelData.id))
                     }
@@ -110,7 +110,7 @@ Page {
             }
             Button {
                 text: qsTr("Install")
-                enabled: wineBox.currentText.length > 0
+                enabled: wineBox.currentText.length > 0 && !page.working
                 onClicked: page.run(["update", "--wine", wineBox.currentText],
                                     qsTr("Downloading wine %1; the package signature is checked against pacman's keyring.").arg(wineBox.currentText))
             }

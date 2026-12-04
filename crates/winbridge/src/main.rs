@@ -174,6 +174,30 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// Optional kernel module that recognises PE/MSI files at execve (DKMS)
+    Kmod {
+        #[command(subcommand)]
+        cmd: KmodCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum KmodCmd {
+    /// Show module, DKMS, taint, lockdown and fallback state (no root needed)
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show the install plan; with --apply, build with DKMS and load the module (root)
+    Install {
+        #[arg(long)]
+        apply: bool,
+    },
+    /// Show the removal plan; with --apply, unload and remove the module (root)
+    Remove {
+        #[arg(long)]
+        apply: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -603,6 +627,90 @@ fn latest_backup() -> Result<PathBuf> {
     system::backups().pop().ok_or_else(|| format!("no backups in {}", system::BACKUP_ROOT).into())
 }
 
+fn cmd_kmod(cmd: KmodCmd) -> Result<()> {
+    use winbridge::kmod;
+    let (what, apply) = match cmd {
+        KmodCmd::Status { json } => return kmod_status(json),
+        KmodCmd::Install { apply } => ("kmod install --apply", apply),
+        KmodCmd::Remove { apply } => ("kmod remove --apply", apply),
+    };
+    let facts = kmod::facts();
+    let install = what.starts_with("kmod install");
+    let plan = if install { kmod::install_plan(&facts) } else { kmod::remove_plan(&facts) };
+    if plan.is_empty() {
+        println!("nothing to remove: {} is not loaded or installed", kmod::MODULE);
+        return Ok(());
+    }
+    if !apply {
+        println!("plan ({}):", if install { "install" } else { "remove" });
+        for s in &plan {
+            println!("  {s}");
+        }
+        if install {
+            let b = kmod::backups_for(&facts.running);
+            match b.last() {
+                Some(d) => println!("now: backup for {} found: {} (checksums are verified with --apply)", facts.running, d.display()),
+                None => println!("now: no backup for the running kernel {}; --apply will refuse. Create one: sudo winbridge backup", facts.running),
+            }
+        }
+        println!("dry run. Re-run with --apply as root: sudo winbridge {what}");
+        return Ok(());
+    }
+    kmod::apply(what, &plan, &facts, "sudo winbridge kmod remove --apply")?;
+    println!("done");
+    Ok(())
+}
+
+fn kmod_status(json: bool) -> Result<()> {
+    let s = winbridge::kmod::status();
+    if json {
+        return print_json(&s);
+    }
+    let yn = |b: bool| if b { "yes" } else { "no" };
+    let opt = |o: &Option<String>| o.clone().unwrap_or_else(|| "(not available)".into());
+    println!("module {} {}", s.module, s.version);
+    println!("loaded:          {} ({})", yn(s.loaded), winbridge::kmod::SYS_MODULE);
+    println!("interpreter:     {}", opt(&s.interpreter));
+    println!("dkms:            {}", if s.dkms_installed { "installed" } else { "not installed" });
+    for e in &s.dkms {
+        println!("  {}/{} {} {} {}", e.module, e.version, e.kernel.as_deref().unwrap_or("-"), e.state, e.note);
+    }
+    println!("sources:         {} ({:?})", s.sources, s.sources_state);
+    println!("autoload:        {} ({})", yn(s.autoload), s.autoload_file);
+    println!("kernels:");
+    for k in &s.kernels {
+        println!(
+            "  {:<22} {:<10} headers: {:<3} dkms: {}{}",
+            k.kernel.version,
+            k.kernel.pkgbase,
+            yn(k.kernel.headers),
+            k.dkms.as_deref().unwrap_or("none"),
+            if k.kernel.running { "  (running)" } else { "" }
+        );
+    }
+    match s.tainted {
+        Some(0) => println!("kernel tainted:  no (0)"),
+        Some(t) => {
+            println!("kernel tainted:  {t} [{}]", s.taint_flags);
+            for n in &s.taint_notes {
+                println!("  {n}");
+            }
+        }
+        None => println!("kernel tainted:  (unreadable)"),
+    }
+    println!("lockdown:        {}", opt(&s.lockdown));
+    println!("sig_enforce:     {}", s.sig_enforce.map(|b| if b { "Y (unsigned modules refused)" } else { "N" }).unwrap_or("(not available)"));
+    println!("secure boot:     {}", s.secure_boot.map(|b| if b { "on" } else { "off" }).unwrap_or("(unknown)"));
+    let f = &s.fallback_binfmt;
+    println!(
+        "fallback rule:   binfmt_misc '{}' {}{}",
+        system::BINFMT_NAME,
+        if f.enabled { "enabled" } else if f.registered { "registered, disabled" } else { "not registered" },
+        if f.persistent { ", persistent" } else { "" }
+    );
+    Ok(())
+}
+
 fn real_main() -> Result<i32> {
     let paths = Paths::detect();
     let argv0 = std::env::args_os().next().unwrap_or_default();
@@ -612,7 +720,19 @@ fn real_main() -> Result<i32> {
         let file = PathBuf::from(it.next().ok_or("winbridge-exec: no program given")?);
         let args = it.map(|a| a.to_string_lossy().into_owned()).collect();
         let cfg = Config::load(&paths)?;
-        return cmd_run(&paths, &cfg, Some(file), None, None, opts(args, false, false));
+        let kind = analyze::classify(&file)?;
+        return match launch::exec_action(&file, &kind) {
+            launch::ExecAction::Refuse(msg) => {
+                eprintln!("winbridge: {msg}");
+                Ok(126)
+            }
+            launch::ExecAction::Install => {
+                let app = launch::install(&paths, &cfg, &file, None, &opts(args, false, false))?;
+                println!("{} ({})\n  program: {}\n  run:     winbridge run --app {}", app.name, app.id, app.exe.display(), app.id);
+                Ok(0)
+            }
+            launch::ExecAction::Run => cmd_run(&paths, &cfg, Some(file), None, None, opts(args, false, false)),
+        };
     }
     let cli = Cli::parse();
     let cfg = Config::load(&paths)?;
@@ -953,6 +1073,7 @@ fn real_main() -> Result<i32> {
             println!("handler installed:       {} ({})", s.handler_present, system::HANDLER);
             println!("rule:                    {}", system::binfmt_rule());
         }
+        Cmd::Kmod { cmd } => cmd_kmod(cmd)?,
     }
     Ok(0)
 }

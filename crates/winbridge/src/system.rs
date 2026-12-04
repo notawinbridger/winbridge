@@ -138,6 +138,8 @@ pub fn doctor(paths: &crate::paths::Paths) -> Vec<Check> {
             c.push(check("exe handler", level, detail));
         }
     }
+    let (level, detail) = crate::kmod::doctor_check(&crate::kmod::facts());
+    c.push(check("kernel module", level, detail));
     c.push(check(
         "handler binary",
         if crate::util::is_executable(Path::new(HANDLER)) { "ok" } else { "info" },

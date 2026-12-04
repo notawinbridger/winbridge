@@ -16,6 +16,18 @@ mkdir -p "$WINBRIDGE_HOME/app" && cp /usr/lib/wine/x86_64-windows/cmd.exe "$WINB
 target/debug/winbridge run "$WINBRIDGE_HOME/app/tool.exe" -- /c "echo ok & exit 7"; echo $?   # prints ok, then 7
 ```
 
+Kernel module (`kmod/`; needs the running kernel's headers; never load it from a test):
+
+```sh
+make -C kmod            # builds winbridge_binfmt.ko against /usr/lib/modules/$(uname -r)/build
+make -C kmod test       # userspace unit tests for wb_pe.h (gcc, ASan/UBSan)
+make -C kmod clean
+```
+
+`cargo build` embeds `kmod/winbridge_binfmt.c`, `wb_pe.h`, `Makefile` and `dkms.conf`
+(`include_str!`), so those four files must exist. If you change `PACKAGE_VERSION`
+in `dkms.conf`, change `kmod::VERSION` and `SRC_DIR` too (a test checks this).
+
 GUI tests (Qt Quick Test, against the real CLI in a throwaway home):
 
 ```sh
@@ -41,5 +53,5 @@ done   # any QML error is printed; inspect the PNGs
   paths that run implicitly.
 - Parsing code treats input as hostile: bounds-check, cap loops, no `unsafe`.
 - Keep dependencies minimal (Rust: clap, serde, serde_json, sha2, libc; GUI: Qt 6 only;
-  external tools: curl, tar, gpgv, bwrap, osslsigncode).
+  external tools: curl, tar, gpgv, bwrap, osslsigncode; dkms and modprobe for `kmod`).
 - Update CHANGELOG.md and the relevant doc with every change.

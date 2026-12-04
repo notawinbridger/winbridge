@@ -1,7 +1,8 @@
 # Architecture
 
 ```
- ./app.exe ──execve──▶ kernel binfmt_misc ──(magic "MZ")──▶ /usr/local/bin/winbridge-exec app.exe args
+ ./app.exe ──execve──▶ [winbridge_binfmt module, optional: PE exe/dll, .msi] ─┐
+                      └▶ kernel binfmt_misc ──(magic "MZ", fallback)──────────┴▶ /usr/local/bin/winbridge-exec app.exe args
                                                               │
  winbridge run/install/... (CLI, GUI later) ─────────────────▶│
                                                               ▼
@@ -12,6 +13,7 @@
                           │ prefix   ── create prefix, sandbox, drive mapping          │
                           │ launch   ── env, spawn, supervise, logs, history, install  │
                           │ system   ── doctor, backup/restore, binfmt integration     │
+                          │ kmod     ── optional kernel module: status, DKMS plans     │
                           │ update   ── package check, verified GE-Proton download     │
                           └───────────────────────────────────────────────────────────┘
                                                               │
@@ -22,9 +24,16 @@
 ## Design decisions
 
 **Kernel does recognition only.** binfmt_misc matches `MZ` and hands the file
-to `winbridge-exec`. All compatibility logic stays in user space. A custom
-kernel module was evaluated and rejected for now; see
-[docs/kernel-integration.md](docs/kernel-integration.md).
+to `winbridge-exec`. All compatibility logic stays in user space. The optional
+module `winbridge_binfmt` (`kmod/`, installed with `winbridge kmod install`)
+does the same job with exact PE/MSI recognition. It sits ahead of binfmt_misc
+in the kernel's handler list and declines everything else, so binfmt_misc
+remains the fallback. See [docs/kernel-integration.md](docs/kernel-integration.md).
+
+**System changes are plans.** `kmod install/remove` (like `restore`) build a
+list of steps from the current state with a pure function (`kmod::install_plan`,
+unit-tested), print it, and execute it only with `--apply` as root. Execution
+stops at the first failure and prints what was done.
 
 **ELF is never touched.** The rule matches the `MZ` magic only; ELF and
 scripts are handled by `binfmt_elf`/`binfmt_script` before binfmt_misc
@@ -32,7 +41,8 @@ is consulted.
 
 **The handler validates.** `MZ` also matches 16-bit DOS programs and random
 files. The handler parses the PE header and refuses DLLs, drivers, EFI
-images and DOS programs with a clear message.
+images and DOS programs with a clear message and exit code 126. It hands
+`.msi` packages to the installer path (`launch::exec_action`).
 
 **No daemon yet.** Every command is a short-lived process that reads and
 writes JSON files atomically (temp file + rename). A persistent service adds
@@ -82,7 +92,9 @@ it never panics. Installer detection scans the first 4 MiB and the overlay head.
 
 - `apps.json` is only changed through `AppDb::update`, which holds an
   exclusive `flock` on `apps.lock` across load, modify and save.
-- Each live run writes `<state>/running/<app>.json` with the PID and the
+- Each live run writes `<state>/running/<app>.json` with a PID (WinBridge's
+  own for unconfined runs, so `stop` and signals reach it while it waits for
+  `wineserver -w`; bwrap's for confined runs) and the
   process start time (`/proc/<pid>/stat` field 22), and removes it when the
   run ends. Liveness compares the start time, because Wine rewrites its
   command line to the Windows path, and the start time also rules out reused

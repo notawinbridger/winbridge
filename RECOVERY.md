@@ -2,8 +2,9 @@
 
 WinBridge never modifies your kernel, initramfs, boot loader or boot entries
 unless you run an explicit root command (`winbridge integrate --enable`,
-`winbridge restore --apply`). This template explains how to undo everything
-WinBridge can change, and how to recover a system that does not boot.
+`winbridge kmod install --apply`, `winbridge restore --apply`). This template
+explains how to undo everything WinBridge can change, and how to recover a
+system that does not boot.
 
 **Make it specific to your machine.** Copy this file to
 `/etc/winbridge/RECOVERY.md` and fill in the `<placeholders>`. `winbridge recovery`
@@ -85,19 +86,63 @@ sudo systemctl restart systemd-binfmt.service
 
 Remove the double-click association with `winbridge integrate --desktop off`.
 
-## 5. Live USB and chroot (Arch Linux)
+## 5. Unload and remove the WinBridge kernel module
+
+This applies only if `winbridge kmod install --apply` was run. Check with
+`winbridge kmod status` or `lsmod | grep winbridge_binfmt`. Once the module is
+gone, `./program.exe` goes to the binfmt_misc rule from section 4 again, if
+that rule is still registered.
+
+```sh
+winbridge kmod remove             # dry run: lists every step
+sudo winbridge kmod remove --apply
+```
+
+Without WinBridge:
+
+```sh
+sudo modprobe -r winbridge_binfmt                    # unload (an error only means it was not loaded)
+sudo dkms remove -m winbridge-binfmt -v 0.7.0 --all  # remove the built module from every kernel
+sudo rm -rf /usr/src/winbridge-binfmt-0.7.0          # module sources
+sudo rm -f /etc/modules-load.d/winbridge.conf        # stop loading it at boot
+```
+
+If `dkms status` shows `winbridge-binfmt/0.7.0: broken`, the source directory
+was deleted first, and dkms then refuses to touch that version. Delete the
+leftovers by hand:
+
+```sh
+sudo rm -rf /var/lib/dkms/winbridge-binfmt
+sudo rm -f /usr/lib/modules/*/updates/dkms/winbridge_binfmt.ko*
+for k in /usr/lib/modules/*/; do sudo depmod -a "$(basename "$k")"; done
+```
+
+**If the module ever stops the system from booting:** in the GRUB menu, select
+the entry and press `e`. At the end of the line that starts with `linux`, add
+
+```
+module_blacklist=winbridge_binfmt
+```
+
+Then boot with `Ctrl-x` or `F10`. The change lasts for that one boot only,
+and the kernel will not load the module. After booting, remove the module as
+shown above. You can also boot the fallback kernel (section 2), or use a
+live USB (section 6) and run the "Without WinBridge" commands inside the
+chroot, without `sudo` and without `modprobe -r`.
+
+## 6. Live USB and chroot (Arch Linux)
 
 ```sh
 mount /dev/disk/by-uuid/<ROOT_UUID> /mnt
 mount /dev/disk/by-uuid/<ESP_UUID> /mnt<ESP_MOUNT>
 arch-chroot /mnt
-# now run the commands from sections 3 and 4 without sudo
+# now run the commands from sections 3, 4 and 5 without sudo
 exit
 umount -R /mnt
 reboot
 ```
 
-## 6. Rebuild the boot loader (GRUB, UEFI)
+## 7. Rebuild the boot loader (GRUB, UEFI)
 
 ```sh
 grub-install --target=x86_64-efi --efi-directory=<ESP_MOUNT> --boot-directory=/boot --removable
