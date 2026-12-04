@@ -159,14 +159,19 @@ is safe.
 (unit tests), and the dry run and `kmod status` on the development machine.
 `--apply` has not been run there yet.
 
-### Any distribution: the standalone installer
+### Any distribution: `install.sh`
 
-`kmod/winbridge-kmod-installer.sh` is one self-contained POSIX shell file
-with the module sources embedded in plain text. By default it also installs
-WinBridge's command-line tool: it clones the git repository (`REPO_URL` at
-the top of the file, tag `v<version>`), builds it with Cargo **as the user
-who ran sudo/doas** (never as root), and installs `winbridge` and
-`winbridge-exec` to `/usr/local/bin`. The files it installed are listed in
+`install.sh` in the repository root is the one file to share. It is a POSIX
+shell script that clones the git repository (`REPO_URL` at the top of the
+file, branch `main`) **as the user who ran sudo/doas** (never as root) into
+a temporary directory, and from that clone:
+
+- builds WinBridge's command-line tool with Cargo as that user, and installs
+  `winbridge` and `winbridge-exec` to `/usr/local/bin`;
+- copies `kmod/` (module sources, version from its `dkms.conf`) to
+  `/usr/src/winbridge-binfmt-<version>/` and builds the module.
+
+The temporary clone is removed when the script exits. The files it installed are listed in
 `/var/lib/winbridge-installer/installed-files`; `uninstall` removes exactly
 those, never `~/.local/share/winbridge`.
 
@@ -175,14 +180,16 @@ programs with plain Wine. If neither WinBridge nor Wine is there, it says so
 and offers to install Wine; the module stays inert until one exists.
 
 ```sh
-sh winbridge-kmod-installer.sh status            # no root needed
-sudo sh winbridge-kmod-installer.sh              # install: asks before changing anything
-sudo sh winbridge-kmod-installer.sh uninstall
-sudo sh winbridge-kmod-installer.sh --no-winbridge          # module only
-sudo sh winbridge-kmod-installer.sh --repo URL --ref main   # another repository or branch
+sh install.sh status                       # no root needed
+sudo sh install.sh                         # install: asks before changing anything
+sudo sh install.sh uninstall
+sudo sh install.sh --no-winbridge          # module only (still clones, for kmod/)
+sudo sh install.sh --repo URL --ref v0.7.0 # another repository, tag or branch
 ```
 
-- Building WinBridge needs git, a C compiler and Rust 1.89 or newer. Missing
+It needs network access to the repository (or a local path for `--repo`).
+
+- It needs git and a C compiler; building WinBridge also needs Rust 1.89 or newer. Missing
   git/gcc: it offers the distribution's package command. Rust: it offers the
   distribution package on Arch, Fedora, openSUSE, Alpine and Void. Debian,
   Ubuntu and Linux Mint ship an older rustc, so there it stops and shows the
@@ -209,11 +216,11 @@ sudo sh winbridge-kmod-installer.sh --repo URL --ref main   # another repository
 - Unlike `winbridge kmod install`, it does not require a WinBridge kernel
   backup: it changes no kernel, initramfs or boot loader files.
 
-Regenerate it after changing the module: `make -C kmod installer`
-(`make -C kmod test` fails while it is stale).
-Tested on Arch only (DKMS and `--no-dkms` paths, and cloning and building
-WinBridge from a local git repository into a temporary prefix:
-`WB_TEST_E2E=1 sh kmod/test/installer_test.sh`). The other distributions'
+Tests: `make -C kmod test` (no root; includes cloning a small local
+repository), and `WB_TEST_E2E=1 sh kmod/test/installer_test.sh` (clones and
+builds WinBridge into a temporary prefix). Tested for real on Arch only:
+`sudo sh install.sh` with DKMS, plus the `--no-dkms` path of the earlier
+embedded-source version. The other distributions'
 package commands, Mint included, are covered by unit tests, not by real
 installs.
 

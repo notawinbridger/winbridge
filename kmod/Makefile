@@ -2,8 +2,7 @@
 #
 # Build:  make [KDIR=/lib/modules/<version>/build] [W=1] [LLVM=1]
 # Clean:  make clean
-# Test:   make test   (userspace unit tests for wb_pe.h and the installer, host gcc)
-# Installer: make installer   (regenerates winbridge-kmod-installer.sh)
+# Test:   make test   (userspace unit tests for wb_pe.h and ../install.sh, host gcc)
 
 # KBUILD_EXTMOD, not KERNELRELEASE: dkms appends KERNELRELEASE= to our make.
 ifneq ($(KBUILD_EXTMOD),)
@@ -32,13 +31,10 @@ clean:
 test/pe_test: test/pe_test.c wb_pe.h
 	$(HOSTCC) $(TEST_CFLAGS) -I$(CURDIR) -o $@ $<
 
-installer:
-	sh mkinstaller.sh
-
 test: test/pe_test
 	./test/pe_test
 	sh test/installer_test.sh
 
-.PHONY: all clean test installer
+.PHONY: all clean test
 
 endif

@@ -117,17 +117,15 @@ Other distributions, or without Rust: the single-file installer. Download it,
 read it (it runs as root), then run it:
 
 ```sh
-curl -fLO https://raw.githubusercontent.com/notawinbridger/winbridge/main/kmod/winbridge-kmod-installer.sh
-less winbridge-kmod-installer.sh
-sudo sh winbridge-kmod-installer.sh
+curl -fLO https://raw.githubusercontent.com/notawinbridger/winbridge/main/install.sh
+less install.sh
+sudo sh install.sh
 ```
 
-The installer is
-`kmod/winbridge-kmod-installer.sh` (`sudo sh winbridge-kmod-installer.sh`,
-`... uninstall`, `... status`). It also builds and installs WinBridge from
-its git repository (as your user, not root), and uses DKMS when available.
-With `--no-winbridge` it installs only the module, which then starts
-programs with plain Wine. Supported: Arch, Debian, Ubuntu, Linux Mint,
+`install.sh` (also `... uninstall`, `... status`) clones this repository as
+your user, not root, builds and installs WinBridge, and builds the kernel
+module from `kmod/` (with DKMS when available). With `--no-winbridge` it
+installs only the module, which then starts programs with plain Wine. Supported: Arch, Debian, Ubuntu, Linux Mint,
 Fedora, RHEL-likes, openSUSE, Alpine, Void (tested on Arch). See
 [docs/kernel-integration.md](docs/kernel-integration.md).
 
