@@ -3,6 +3,7 @@
 #include <QQmlApplicationEngine>
 #include <QtQml/qqmlextensionplugin.h>
 #include <QQuickWindow>
+#include <QSGRendererInterface>
 #include <QTimer>
 
 Q_IMPORT_QML_PLUGIN(WinBridgePlugin)
@@ -13,6 +14,11 @@ int main(int argc, char *argv[])
     QGuiApplication::setApplicationName(QStringLiteral("WinBridge"));
     QGuiApplication::setDesktopFileName(QStringLiteral("winbridge-gui"));
     QGuiApplication::setWindowIcon(QIcon::fromTheme(QStringLiteral("application-x-ms-dos-executable")));
+
+    // A forms UI needs no GPU: the software renderer halves the memory (no GL driver, no GPU buffers;
+    // measured 71 -> 37 MB PSS). QT_QUICK_BACKEND or QSG_RHI_BACKEND still choose another one.
+    if (qEnvironmentVariableIsEmpty("QT_QUICK_BACKEND") && qEnvironmentVariableIsEmpty("QSG_RHI_BACKEND"))
+        QQuickWindow::setGraphicsApi(QSGRendererInterface::Software);
 
     QQmlApplicationEngine engine;
     QObject::connect(&engine, &QQmlApplicationEngine::objectCreationFailed, &app,

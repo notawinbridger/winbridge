@@ -93,6 +93,12 @@ keyring that has not been revoked.
 Tested: a genuine installer passes, a copy with one changed byte fails (digest MISMATCH), and a
 bundle without Root 2011 fails the chain.
 
+**Wine Mono** (`winbridge redist install <app> mono`) is not from Microsoft. Its version and
+SHA-256 are read from the `appwiz.cpl` of the app's Wine runtime, the values Wine itself checks
+its Mono download against; that file came with the distribution's signed Wine package. The
+download (HTTPS, dl.winehq.org) must match one of the SHA-256 values in that file, or it is
+deleted. Proton runtimes are refused (Proton brings its own).
+
 **Profile imports** are refused unless they are verified, either by a SHA-256
 you obtained from a trusted source, or by an OpenPGP signature checked
 against a keyring you chose.

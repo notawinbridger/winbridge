@@ -80,7 +80,7 @@ pub fn missing_hint(dll: &str) -> String {
     } else if starts("d3dx") || starts("xinput") || starts("xaudio") || starts("x3daudio") || starts("d3dcompiler") || starts("xactengine") {
         "DirectX redistributable component: run Microsoft's DirectX end-user runtime installer in this app's prefix".into()
     } else if d == "mscoree.dll" {
-        ".NET program: install wine-mono (`sudo pacman -S wine-mono`) or Microsoft .NET in the prefix".into()
+        ".NET program: `winbridge redist install <app> mono` (or install the distribution's wine-mono package)".into()
     } else if starts("steam_api") {
         "Steamworks DLL; games ship it next to the executable. The game files may be incomplete".into()
     } else if starts("physx") {

@@ -108,6 +108,9 @@ pub fn enable() -> Result<()> {
 }
 
 pub fn disable() -> Result<()> {
+    if crate::util::is_root() {
+        return bail("desktop integration is per user; run it without sudo");
+    }
     let mf = mimeapps_file();
     if let Ok(old) = std::fs::read_to_string(&mf) {
         crate::util::write_text(&mf, &edit_defaults(&old, &MIME_TYPES, None))?;

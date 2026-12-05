@@ -169,8 +169,8 @@ enum Cmd {
         /// Unregister it and restore Wine's rule (root)
         #[arg(long)]
         disable: bool,
-        /// Double-click association for .exe/.msi in this user's desktop: on or off
-        #[arg(long)]
+        /// Double-click association for .exe/.msi in this user's desktop: on or off (without sudo)
+        #[arg(long, conflicts_with_all = ["enable", "disable"])]
         desktop: Option<String>,
         /// Hyprland (Lua config): center floating Windows program windows: on or off
         // Per user (refuses root) while --enable/--disable need root: together they would half-apply.
@@ -400,7 +400,7 @@ fn cmd_inspect(paths: &Paths, cfg: &Config, file: &Path, json: bool) -> Result<(
             println!("subsystem:   {} {}.{}", pe.subsystem.as_str(), pe.subsystem_version.0, pe.subsystem_version.1);
             println!("built:       {}", iso_time(pe.timestamp as u64));
             if pe.is_dotnet {
-                println!(".NET:        yes (needs wine-mono or Microsoft .NET)");
+                println!(".NET:        yes (needs Wine Mono: `winbridge redist install <app> mono`)");
             }
             if let Some(i) = pe.installer {
                 println!("installer:   {}", i.as_str());
@@ -909,6 +909,7 @@ fn real_main() -> Result<i32> {
                 for r in winbridge::redist::CATALOG.iter() {
                     println!("{:<10} {}\n           {}", r.id, r.description, r.url);
                 }
+                println!("{:<10} {}\n           https://dl.winehq.org/wine/wine-mono/", winbridge::redist::MONO_ID, winbridge::redist::MONO_DESCRIPTION);
             }
             RedistCmd::Install { app, ids } => {
                 let a = AppDb::load(&paths)?.find(&app)?.clone();

@@ -26,24 +26,36 @@ ApplicationWindow {
             Layout.preferredWidth: 200
         }
 
+        // Pages are built the first time they are shown, then kept: each one loads its data from the
+        // CLI when it is created, and most sessions open only a few of them.
         StackLayout {
+            objectName: "pages"
             Layout.fillWidth: true
             Layout.fillHeight: true
             currentIndex: sidebar.currentIndex
 
-            AppsPage {
-                onShowLogs: appId => {
-                    logsPage.openApp(appId)
-                    sidebar.currentIndex = 4
+            LazyPage {
+                sourceComponent: AppsPage {
+                    onShowLogs: appId => {
+                        logsLoader.active = true
+                        logsLoader.item.openApp(appId)
+                        sidebar.currentIndex = 4
+                    }
                 }
             }
-            InspectPage {}
-            RuntimesPage {}
-            ProfilesPage {}
-            LogsPage { id: logsPage }
-            SystemPage {}
-            SettingsPage {}
+            LazyPage { sourceComponent: InspectPage {} }
+            LazyPage { sourceComponent: RuntimesPage {} }
+            LazyPage { sourceComponent: ProfilesPage {} }
+            LazyPage { id: logsLoader; sourceComponent: LogsPage {} }
+            LazyPage { sourceComponent: SystemPage {} }
+            LazyPage { sourceComponent: SettingsPage {} }
         }
+    }
+
+    component LazyPage: Loader {
+        // The assignment replaces the binding, so a page stays loaded once it has been shown.
+        active: StackLayout.isCurrentItem
+        StackLayout.onIsCurrentItemChanged: if (StackLayout.isCurrentItem) active = true
     }
 
     footer: ToolBar {

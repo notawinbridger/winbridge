@@ -14,6 +14,10 @@
 //! Sources: learn.microsoft.com/cpp/windows/latest-supported-vc-redist (URLs),
 //! learn.microsoft.com/cpp/windows/redistributing-visual-cpp-files (switches),
 //! microsoft.com/pkiops/docs/repository.htm (root thumbprints, verified 2026-11-28).
+//!
+//! `mono` (Wine Mono, Wine's .NET Framework replacement) is not from Microsoft and has its own
+//! trust chain: the version and SHA-256 come from the app's Wine runtime (`appwiz.cpl`, the file
+//! Wine itself checks downloads with), whose package the distribution signed.
 
 use crate::config::{App, Config};
 use crate::launch::{launch, Options};
@@ -57,6 +61,69 @@ pub const CATALOG: [Redist; 2] = [
     },
 ];
 
+/// `redist install <app> mono`: Wine Mono for .NET Framework programs (see the module docs).
+pub const MONO_ID: &str = "mono";
+pub const MONO_DESCRIPTION: &str = "Wine Mono: .NET Framework 4.x replacement for Wine (version and SHA-256 from the app's Wine)";
+
+/// The Wine Mono version a Wine build installs and the SHA-256 values it embeds, from its
+/// `appwiz.cpl`: the UTF-16 file name `wine-mono-<version>-x86.msi` and runs of 64 hex digits
+/// (Wine Mono's and Wine Gecko's).
+pub fn mono_expectation(appwiz: &[u8]) -> Option<(String, Vec<String>)> {
+    let needle: Vec<u8> = "wine-mono-".encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let start = appwiz.windows(needle.len()).position(|w| w == needle.as_slice())? + needle.len();
+    let rest: String = appwiz[start..].as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).take(40)
+        .map_while(|u| char::from_u32(u as u32)).take_while(|c| *c != '\0').collect();
+    let version = rest.strip_suffix("-x86.msi")?;
+    if version.is_empty() || !version.chars().all(|c| c.is_ascii_digit() || c == '.') {
+        return None;
+    }
+    let mut hashes = Vec::new();
+    for run in appwiz.split(|b| !b.is_ascii_hexdigit()) {
+        if run.len() == 64 {
+            hashes.push(String::from_utf8_lossy(run).to_ascii_lowercase());
+        }
+    }
+    (!hashes.is_empty()).then(|| (version.to_string(), hashes))
+}
+
+/// Wine's own download cache: Wine installs Wine Mono from here, without asking, when a prefix needs it.
+fn wine_cache() -> PathBuf {
+    match std::env::var_os("XDG_CACHE_HOME") {
+        Some(d) if Path::new(&d).is_absolute() => PathBuf::from(d).join("wine"),
+        _ => crate::paths::home().join(".cache/wine"),
+    }
+}
+
+fn install_mono(paths: &Paths, cfg: &Config, app: &App) -> Result<i32> {
+    let rt = crate::launch::runtime_for(paths, cfg, app)?;
+    if rt.kind != crate::runtime::Kind::Wine {
+        return bail(format!("{} is a Proton runtime: Proton brings its own Wine Mono", rt.id));
+    }
+    let appwiz = rt.builtin_dirs.iter().map(|(_, d)| d.join("appwiz.cpl")).find(|p| p.is_file())
+        .ok_or_else(|| format!("{} has no appwiz.cpl to read the Wine Mono version from", rt.id))?;
+    let (version, hashes) = mono_expectation(&std::fs::read(&appwiz)?)
+        .ok_or_else(|| format!("no Wine Mono version and checksum found in {}", appwiz.display()))?;
+    let name = format!("wine-mono-{version}-x86.msi");
+    let dir = wine_cache();
+    std::fs::create_dir_all(&dir)?;
+    let file = dir.join(&name);
+    let ok = |f: &Path| crate::util::sha256_file(f).is_ok_and(|h| hashes.contains(&h.to_ascii_lowercase()));
+    if !ok(&file) {
+        let tmp = dir.join(format!("{name}.part"));
+        let got = crate::update::download(&format!("https://dl.winehq.org/wine/wine-mono/{version}/{name}"), &tmp);
+        if got.is_err() || !ok(&tmp) {
+            let _ = std::fs::remove_file(&tmp);
+            got?;
+            return bail(format!("{name}: SHA-256 does not match the value in {}; refusing", appwiz.display()));
+        }
+        std::fs::rename(&tmp, &file).ctx(|| format!("saving {}", file.display()))?;
+    }
+    eprintln!("verified {name} against {} ({} {})", appwiz.display(), rt.id, rt.version);
+    eprintln!("installing Wine Mono {version} into {}", app.wineprefix().display());
+    let opts = Options { args: vec!["/qn".into()], wait_all: Some(true), ..Default::default() };
+    launch(paths, cfg, app, &file, &opts)
+}
+
 /// Windows Installer exit codes (learn.microsoft.com/windows/win32/msi/error-codes).
 /// Returns (success, meaning). 0, 1641 and 3010 indicate success per that page.
 pub fn describe_exit(code: i32) -> (bool, &'static str) {
@@ -72,9 +139,13 @@ pub fn describe_exit(code: i32) -> (bool, &'static str) {
     }
 }
 
-pub fn find(id: &str) -> Result<&'static Redist> {
-    CATALOG.iter().find(|r| r.id == id).ok_or_else(|| {
-        let ids: Vec<&str> = CATALOG.iter().map(|r| r.id).collect();
+/// Check a package ID: a catalog entry, or `mono` (None).
+pub fn find(id: &str) -> Result<Option<&'static Redist>> {
+    if id == MONO_ID {
+        return Ok(None);
+    }
+    CATALOG.iter().find(|r| r.id == id).map(Some).ok_or_else(|| {
+        let ids: Vec<&str> = CATALOG.iter().map(|r| r.id).chain([MONO_ID]).collect();
         format!("unknown redistributable '{id}' (available: {})", ids.join(", ")).into()
     })
 }
@@ -127,7 +198,7 @@ fn roots_file(paths: &Paths) -> Result<PathBuf> {
 /// Download (or reuse), verify, and run the installer inside the app's prefix.
 pub fn install(paths: &Paths, cfg: &Config, app: &App, id: &str) -> Result<i32> {
     crate::launch::refuse_root()?;
-    let r = find(id)?;
+    let Some(r) = find(id)? else { return install_mono(paths, cfg, app) };
     let roots = roots_file(paths)?;
     let dir = paths.cache.join("redist");
     std::fs::create_dir_all(&dir)?;
@@ -161,6 +232,29 @@ mod tests {
     fn exit_codes() {
         assert!(describe_exit(0).0 && describe_exit(3010).0 && describe_exit(1641).0 && describe_exit(1638).0);
         assert!(!describe_exit(1603).0 && !describe_exit(1602).0 && !describe_exit(42).0);
+    }
+
+    #[test]
+    fn mono_version_and_hashes_from_appwiz() {
+        let h1 = "e590b7d988a32d6aa4cf1d8aa3aa3d33766fdd4cf4c89c2dcc2095ecb28d066f";
+        let h2 = "DF2DFC1665C2511882E7CABD56EAFD0C0A3D94E5A7E86F969277F6C189D418D3";
+        let mut bin = b"\x00junk ".to_vec();
+        bin.extend("wine-mono-11.3.0-x86.msi\0".encode_utf16().flat_map(u16::to_le_bytes));
+        bin.extend(format!("\x01{h1}\x00{h2}\x00{}x\x00", &h1[..63]).as_bytes());
+        let (v, hashes) = mono_expectation(&bin).unwrap();
+        assert_eq!(v, "11.3.0");
+        assert_eq!(hashes, vec![h1.to_string(), h2.to_ascii_lowercase()], "63-digit runs are not hashes");
+        // A version with anything but digits and dots is refused (it becomes a URL and a file name).
+        let mut bad = Vec::new();
+        bad.extend("wine-mono-1/../x-x86.msi\0".encode_utf16().flat_map(u16::to_le_bytes));
+        bad.extend(h1.as_bytes());
+        assert_eq!(mono_expectation(&bad), None);
+        assert_eq!(mono_expectation(h1.as_bytes()), None, "no version: nothing");
+        // The real system Wine, when present.
+        if let Ok(real) = std::fs::read("/usr/lib/wine/x86_64-windows/appwiz.cpl") {
+            let (v, hashes) = mono_expectation(&real).expect("system appwiz.cpl");
+            assert!(v.chars().next().is_some_and(|c| c.is_ascii_digit()) && !hashes.is_empty(), "{v} {hashes:?}");
+        }
     }
 
     #[test]

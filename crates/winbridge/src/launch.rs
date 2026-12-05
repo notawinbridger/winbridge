@@ -108,6 +108,15 @@ fn pe_of(path: &Path) -> Result<(FileKind, Option<PeInfo>)> {
     Ok((kind, pe))
 }
 
+/// The runtime `launch` picks for the app's own program.
+pub fn runtime_for(paths: &Paths, cfg: &Config, app: &App) -> Result<Runtime> {
+    let (kind, pe) = pe_of(&app.exe)?;
+    let (settings, _) = effective_settings(paths, app)?;
+    let probe = pe.unwrap_or_else(installer_probe);
+    let is_installer = app.kind == AppKind::Installer || analyze::looks_like_installer(&app.exe, &kind);
+    Ok(runtime::select(&runtime::discover(paths), settings.runtime.as_deref(), cfg, &probe, is_installer)?.runtime)
+}
+
 /// Settings after applying matching profiles and then the app's own settings.
 fn effective_settings(paths: &Paths, app: &App) -> Result<(Settings, Vec<String>)> {
     let sha = crate::util::sha256_file(&app.exe).unwrap_or_default();

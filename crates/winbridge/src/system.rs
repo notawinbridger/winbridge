@@ -221,7 +221,7 @@ pub fn doctor(paths: &crate::paths::Paths) -> Vec<Check> {
         }
     }
     let mono = Path::new("/usr/share/wine/mono").is_dir();
-    c.push(check("wine-mono", if mono { "ok" } else { "info" }, if mono { "installed" } else { "not installed; .NET programs need it (`sudo pacman -S wine-mono`)" }));
+    c.push(check("wine-mono", if mono { "ok" } else { "info" }, if mono { "installed" } else { "not installed system-wide; .NET programs need it: `winbridge redist install <app> mono`" }));
     if is_root() {
         c.push(check("user", "warn", "running as root; Windows programs are refused as root"));
     }

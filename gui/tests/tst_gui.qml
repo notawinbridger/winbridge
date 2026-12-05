@@ -37,6 +37,10 @@ Item {
         }
     }
     Component {
+        id: mainComp
+        Main {}
+    }
+    Component {
         id: sidebarComp
         Sidebar {
             width: 200
@@ -485,6 +489,22 @@ Item {
             findChild(page, "runtimeBox").forceActiveFocus()
             compare(Backend.busy, 0)
             compare(page.message, "")
+        }
+
+        function test_pages_load_when_first_shown() {
+            const win = createTemporaryObject(mainComp, root)
+            const pages = findChild(win.contentItem, "pages")
+            const loaded = () => Array.from({ length: pages.count }, (_, i) => pages.children[i].item !== null)
+            compare(loaded(), [true, false, false, false, false, false, false])
+            findChild(win.contentItem, "sidebar").currentIndex = 6
+            compare(loaded(), [true, false, false, false, false, false, true])
+            findChild(win.contentItem, "sidebar").currentIndex = 0
+            compare(loaded(), [true, false, false, false, false, false, true], "a shown page stays loaded")
+            // Apps > Logs for one app opens the Logs page, building it first.
+            pages.children[0].item.showLogs("fixture")
+            compare(findChild(win.contentItem, "sidebar").currentIndex, 4)
+            verify(pages.children[4].item !== null)
+            waitIdle()
         }
 
         function test_sidebar_keyboard_navigation() {

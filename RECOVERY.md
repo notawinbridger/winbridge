@@ -111,12 +111,12 @@ Without WinBridge:
 
 ```sh
 sudo modprobe -r winbridge_binfmt                    # unload (an error only means it was not loaded)
-sudo dkms remove -m winbridge-binfmt -v 0.8.0 --all  # remove the built module from every kernel
-sudo rm -rf /usr/src/winbridge-binfmt-0.8.0          # module sources
+sudo dkms remove -m winbridge-binfmt -v 0.9.0 --all  # remove the built module from every kernel
+sudo rm -rf /usr/src/winbridge-binfmt-0.9.0          # module sources
 sudo rm -f /etc/modules-load.d/winbridge.conf        # stop loading it at boot
 ```
 
-If `dkms status` shows `winbridge-binfmt/0.8.0: broken`, the source directory
+If `dkms status` shows `winbridge-binfmt/0.9.0: broken`, the source directory
 was deleted first, and dkms then refuses to touch that version. Delete the
 leftovers by hand:
 

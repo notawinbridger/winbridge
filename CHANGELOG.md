@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.9.0
+
+### Added
+- `winbridge redist install <app> mono`: Wine Mono for .NET Framework programs. The version and
+  SHA-256 come from the `appwiz.cpl` of the app's Wine runtime (the values Wine checks its own Mono
+  download against); the download from dl.winehq.org must match, and is kept in Wine's cache
+  (`~/.cache/wine`), where Wine also finds it for other prefixes. Proton runtimes are refused (they
+  bring their own). Unit-tested; not yet run end to end. `inspect` and `doctor` point to it for .NET
+  programs.
+
+### Changed
+- GUI: about half the memory. It uses Qt Quick's software renderer (no GL driver and no GPU
+  buffers: 71 to 37 MB PSS measured; `QT_QUICK_BACKEND` or `QSG_RHI_BACKEND` still pick another
+  one), and pages are built the first time they are opened instead of all at start-up (79 to 71 MB
+  PSS before the renderer change; the start-up also no longer runs six CLI commands).
+- DKMS package `winbridge-binfmt` 0.9.0 (no module changes).
+
+### Fixed
+- `integrate --desktop` together with `--enable`/`--disable` could half-apply (one needs root, the
+  other refuses it); it is now refused up front. `--desktop off` refuses sudo like `on`.
+- A failed Wine Mono download no longer leaves a `.part` file in Wine's cache.
+
 ## 0.8.0
 
 ### Added

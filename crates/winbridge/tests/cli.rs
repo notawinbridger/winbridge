@@ -46,10 +46,12 @@ fn broken_config_does_not_block_system_commands() {
 #[test]
 fn integrate_rejects_bad_desktop_value_before_enabling() {
     let h = home("integrate");
-    let o = wb(&h, &["integrate", "--enable", "--desktop", "maybe"]);
-    assert!(!o.status.success());
-    // Not "needs root": the value is checked before --enable does anything.
-    assert!(stderr(&o).contains("expected on or off"), "{}", stderr(&o));
+    // Not "needs root": refused before --enable does anything (root-only and per-user changes never mix).
+    let o = wb(&h, &["integrate", "--enable", "--desktop", "on"]);
+    assert_eq!(o.status.code(), Some(2), "{}", stderr(&o));
+    assert!(stderr(&o).contains("cannot be used with"), "{}", stderr(&o));
+    let o = wb(&h, &["integrate", "--desktop", "maybe"]);
+    assert!(!o.status.success() && stderr(&o).contains("expected on or off"), "{}", stderr(&o));
     std::fs::remove_dir_all(h).unwrap();
 }
 

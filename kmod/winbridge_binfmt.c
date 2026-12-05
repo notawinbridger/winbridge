@@ -252,4 +252,4 @@ module_exit(winbridge_binfmt_exit);
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("WinBridge Developer");
 MODULE_DESCRIPTION("Run Windows PE/MSI programs through WinBridge or Wine at exec time");
-MODULE_VERSION("0.8.0");
+MODULE_VERSION("0.9.0");

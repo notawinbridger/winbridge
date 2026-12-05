@@ -66,6 +66,9 @@ For system recovery see [RECOVERY.md](RECOVERY.md) (a template: save a filled-in
 
 - `winbridge redist install <app> vcrun-x64 vcrun-x86`: Microsoft's Visual C++ runtime,
   Authenticode-verified before it runs (needs `osslsigncode`).
+- `winbridge redist install <app> mono`: Wine Mono for .NET Framework programs, the version
+  the app's Wine expects, checked against the SHA-256 in that Wine's `appwiz.cpl`. Unit-tested
+  only so far: the download and install have not been run end to end.
 
 Tested programs: see [docs/compatibility.md](docs/compatibility.md).
 
@@ -177,7 +180,7 @@ Most read commands take `--json` (for scripts and the GUI).
 | `~/.local/share/winbridge/runtimes/` | runtimes downloaded by WinBridge |
 | `~/.local/state/winbridge/logs/<id>/` | one log per run; `history.jsonl` |
 | `/var/backups/winbridge-kernel-backup/` | kernel/boot backups (root) |
-| `/usr/src/winbridge-binfmt-0.8.0/`, `/etc/modules-load.d/winbridge.conf` | kernel module sources (DKMS) and autoload (root, `winbridge kmod install --apply`) |
+| `/usr/src/winbridge-binfmt-0.9.0/`, `/etc/modules-load.d/winbridge.conf` | kernel module sources (DKMS) and autoload (root, `winbridge kmod install --apply`) |
 
 `WINBRIDGE_HOME=/some/dir` keeps everything under one directory (tests, portable use).
 
