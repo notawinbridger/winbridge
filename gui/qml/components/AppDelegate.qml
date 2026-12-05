@@ -49,6 +49,9 @@ ItemDelegate {
                 text: qsTr("%1 · %2 · %3").arg(root.app.arch).arg(root.app.kind).arg(root.app.id)
                 color: palette.placeholderText
                 font.pixelSize: 12
+                // Without fillWidth the layout keeps this label at full width and pushes the buttons out.
+                elide: Text.ElideRight
+                Layout.fillWidth: true
             }
             Label {
                 text: root.app.exe

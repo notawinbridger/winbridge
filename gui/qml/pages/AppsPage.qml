@@ -13,12 +13,16 @@ Page {
     property string message: ""
     property var pendingRemove: null
     property string listJson: ""
+    // CLI calls of refresh() still running; the poll timer skips a tick instead of piling up processes.
+    property int pending: 0
 
     signal showLogs(string appId)
 
     function refresh() {
         // Reassigning an unchanged model would rebuild the list (scroll position, focus) on every poll.
+        page.pending += 2
         Backend.call(["list", "--json"], (code, out, err) => {
+            page.pending--
             if (code !== 0) {
                 page.message = err.trim()
             } else if (out !== page.listJson) {
@@ -27,6 +31,7 @@ Page {
             }
         })
         Backend.call(["runtimes", "--json"], (code, out) => {
+            page.pending--
             if (code !== 0)
                 return
             const ids = JSON.parse(out).map(r => r.id)
@@ -78,6 +83,7 @@ Page {
         }
 
         ListView {
+            clip: true
             Layout.fillWidth: true
             Layout.fillHeight: true
             model: page.apps
@@ -161,9 +167,10 @@ Page {
 
     // Keep running/stopped state current while the page is shown.
     Timer {
+        objectName: "pollTimer"
         interval: 4000
         repeat: true
         running: page.visible
-        onTriggered: page.refresh()
+        onTriggered: if (page.pending === 0) page.refresh()
     }
 }

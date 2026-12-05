@@ -33,13 +33,14 @@ GUI tests (Qt Quick Test, against the real CLI in a throwaway home):
 ```sh
 cmake -S gui -B gui/build -G Ninja && cmake --build gui/build
 gui/tests/run.sh target/debug/winbridge gui/build/tst_gui
+# or: ctest --test-dir gui/build (runs run.sh with -DWINBRIDGE_CLI, default target/release/winbridge)
 ```
 
 GUI rendering check (no display needed):
 
 ```sh
 cmake -S gui -B gui/build -G Ninja && cmake --build gui/build
-for i in 0 1 2 3 4 5; do
+for i in 0 1 2 3 4 5 6; do
   QT_QPA_PLATFORM=offscreen WINBRIDGE_GUI_PAGE=$i WINBRIDGE_GUI_SCREENSHOT=/tmp/page$i.png gui/build/winbridge-gui
 done   # any QML error is printed; inspect the PNGs
 ```

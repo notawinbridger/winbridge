@@ -9,7 +9,10 @@ Dialog {
     property var app: null
     property var runtimeIds: []
     property var apps: []
-    readonly property var otherApps: app ? apps.filter(a => a.id !== app.id && a.prefix !== app.prefix) : []
+    // Snapshots taken in load(): the apps page polls, and a new list would reset the combo boxes while open.
+    property var otherApps: []
+    property var runtimeChoices: ["auto"]
+    property string loadedArgs: ""
 
     signal applyRequested(var args)
     signal redistRequested(string appId)
@@ -28,12 +31,19 @@ Dialog {
     }
     function load() {
         const s = app.settings
+        otherApps = apps.filter(a => a.id !== app.id && a.prefix !== app.prefix)
+        // A runtime missing from the list (removed, or not loaded yet) is still shown, not replaced by "auto".
+        const ids = ["auto"].concat(runtimeIds)
+        if (s.runtime && ids.indexOf(s.runtime) < 0)
+            ids.push(s.runtime)
+        runtimeChoices = ids
         nameField.text = app.name
-        runtimeBox.currentIndex = Math.max(0, runtimeBox.model.indexOf(s.runtime || "auto"))
+        runtimeBox.currentIndex = Math.max(0, ids.indexOf(s.runtime || "auto"))
         sandboxBox.currentIndex = s.sandbox === null || s.sandbox === undefined ? 0 : (s.sandbox ? 1 : 2)
         envArea.text = mapToText(s.env)
         dllArea.text = mapToText(s.dll_overrides)
-        argsField.text = (s.args || []).join(" ")
+        loadedArgs = (s.args || []).join(" ")
+        argsField.text = loadedArgs
         isolationBox.currentIndex = s.isolation === "none" ? 1 : s.isolation === "bwrap" ? 2 : 0
         networkBox.currentIndex = s.network === null || s.network === undefined ? 0 : (s.network ? 1 : 2)
         shareBox.currentIndex = 0
@@ -50,8 +60,10 @@ Dialog {
     onAccepted: {
         const s = app.settings
         const args = ["configure", app.id, "--json", "--name=" + nameField.text,
-                      "--runtime", runtimeBox.currentText,
-                      "--sandbox", ["default", "on", "off"][sandboxBox.currentIndex], "--clear-args"]
+                      "--sandbox", ["default", "on", "off"][sandboxBox.currentIndex]]
+        // Unchanged: not sent, so the CLI keeps the stored value (it refuses runtimes that are not installed).
+        if (runtimeBox.currentText !== (s.runtime || "auto"))
+            args.push("--runtime", runtimeBox.currentText)
         const env = textToMap(envArea.text)
         const dll = textToMap(dllArea.text)
         Object.keys(s.env || {}).filter(k => !(k in env)).forEach(k => args.push("--unset-env", k))
@@ -59,7 +71,11 @@ Dialog {
         Object.keys(env).forEach(k => args.push("--env", k + "=" + env[k]))
         Object.keys(dll).forEach(k => args.push("--dll", k + "=" + dll[k]))
         // shortcut: arguments split on spaces; quoted arguments need the CLI (`--arg` per argument).
-        argsField.text.split(" ").filter(a => a.length > 0).forEach(a => args.push("--arg=" + a))
+        // Only rewritten when edited, so arguments containing spaces set with the CLI survive.
+        if (argsField.text !== loadedArgs) {
+            args.push("--clear-args")
+            argsField.text.split(" ").filter(a => a.length > 0).forEach(a => args.push("--arg=" + a))
+        }
         args.push("--isolation", ["default", "none", "bwrap"][isolationBox.currentIndex])
         args.push("--network", ["default", "on", "off"][networkBox.currentIndex])
         if (shareBox.currentIndex > 0)
@@ -87,7 +103,7 @@ Dialog {
                 objectName: "runtimeBox"
                 Accessible.name: qsTr("Runtime")
                 Layout.fillWidth: true
-                model: ["auto"].concat(root.runtimeIds)
+                model: root.runtimeChoices
             }
 
             Label { text: qsTr("Sandbox") }

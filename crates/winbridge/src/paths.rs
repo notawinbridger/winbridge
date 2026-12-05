@@ -24,14 +24,19 @@ fn xdg(var: &str, fallback: &str) -> PathBuf {
     }
 }
 
+/// `WINBRIDGE_HOME`, made absolute once: a relative root would be stored in apps.json and
+/// handed to Wine, which runs in another directory. `absolute("")` fails, so empty is ignored.
+fn portable_root(v: Option<std::ffi::OsString>) -> Option<PathBuf> {
+    std::path::absolute(v?).ok()
+}
+
 pub fn home() -> PathBuf {
     std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/nonexistent"))
 }
 
 impl Paths {
     pub fn detect() -> Paths {
-        if let Some(root) = std::env::var_os("WINBRIDGE_HOME") {
-            let r = PathBuf::from(root);
+        if let Some(r) = portable_root(std::env::var_os("WINBRIDGE_HOME")) {
             return Paths { config: r.join("config"), data: r.join("data"), state: r.join("state"), cache: r.join("cache") };
         }
         Paths {
@@ -61,5 +66,19 @@ impl Paths {
     }
     pub fn history_file(&self) -> PathBuf {
         self.state.join("history.jsonl")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn winbridge_home_is_made_absolute() {
+        let r = portable_root(Some("rel/wb".into())).unwrap();
+        assert!(r.is_absolute() && r.ends_with("rel/wb"), "{}", r.display());
+        assert_eq!(portable_root(Some("/x".into())), Some(PathBuf::from("/x")));
+        assert_eq!(portable_root(Some("".into())), None);
+        assert_eq!(portable_root(None), None);
     }
 }

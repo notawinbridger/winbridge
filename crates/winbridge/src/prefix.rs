@@ -151,9 +151,24 @@ fn is_link_to(p: &Path, target: &Path) -> bool {
     std::fs::read_link(p).is_ok_and(|t| t == target)
 }
 
+/// `pfx` and `pfx/dosdevices` sit where a confined program can write; a symlink planted there
+/// would aim the host-side changes of `ensure`/`prepare` somewhere else. Call before both.
+pub fn check_links(wineprefix: &Path) -> Result<()> {
+    for p in [wineprefix.to_path_buf(), wineprefix.join("dosdevices")] {
+        if std::fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_symlink()) {
+            return bail(format!(
+                "{} is a symbolic link; refusing to use it in a prefix (to move a prefix, link its parent folder instead)",
+                p.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Apply (or lift) the sandbox and map the program's directory. Idempotent; runs before every launch.
 /// Returns the Windows path to start the program with.
 pub fn prepare(wineprefix: &Path, exe: &Path, sandbox: bool) -> Result<String> {
+    check_links(wineprefix)?;
     let dosdev = wineprefix.join("dosdevices");
     let z = dosdev.join("z:");
     let drive_c = wineprefix.join("drive_c");
@@ -166,12 +181,14 @@ pub fn prepare(wineprefix: &Path, exe: &Path, sandbox: bool) -> Result<String> {
         symlink("/", &z).ctx(|| format!("restoring {}", z.display()))?;
     }
 
+    // Lossy conversion would name a different file (U+FFFD instead of the raw bytes).
+    let text = |p: &Path| p.to_str().map(str::to_string).ok_or_else(|| format!("{} is not valid UTF-8; Wine cannot open it. Rename the file or folder", p.display()));
     // Programs inside drive_c are reachable as C:.
     if let Ok(rel) = exe.strip_prefix(&drive_c) {
-        return Ok(format!("C:\\{}", rel.display().to_string().replace('/', "\\")));
+        return Ok(format!("C:\\{}", text(rel)?.replace('/', "\\")));
     }
     if !sandbox {
-        return Ok(format!("Z:{}", exe.display().to_string().replace('/', "\\")));
+        return Ok(format!("Z:{}", text(exe)?.replace('/', "\\")));
     }
     let dir = exe.parent().ok_or("program has no parent directory")?;
     let w = dosdev.join(APP_DRIVE);
@@ -185,15 +202,23 @@ pub fn prepare(wineprefix: &Path, exe: &Path, sandbox: bool) -> Result<String> {
         Ok(_) => return bail(format!("{} exists and is not a symlink; refusing to touch it", w.display())),
         Err(_) => symlink(dir, &w).ctx(|| format!("mapping {}", w.display()))?,
     }
-    let name = exe.file_name().ok_or("program has no file name")?.to_string_lossy();
+    let name = text(Path::new(exe.file_name().ok_or("program has no file name")?))?;
     Ok(format!("{}\\{}", APP_DRIVE.to_ascii_uppercase(), name))
 }
 
 /// Replace `drive_c/users/<user>/<Folder>` symlinks that lead into `$HOME` with plain folders.
 fn unlink_home_folders(drive_c: &Path) -> Result<()> {
+    // The prefix may hold links planted by a confined program: never follow one out of it.
+    let real_dir = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir());
     let users = drive_c.join("users");
+    if !real_dir(drive_c) || !real_dir(&users) {
+        return Ok(());
+    }
     let Ok(rd) = std::fs::read_dir(&users) else { return Ok(()) };
     for user in rd.flatten() {
+        if !user.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
         let Ok(items) = std::fs::read_dir(user.path()) else { continue };
         for item in items.flatten() {
             let p: PathBuf = item.path();
@@ -212,7 +237,9 @@ mod tests {
     use super::*;
 
     fn fake_prefix() -> PathBuf {
-        let root = std::env::temp_dir().join(format!("wb-prefix-test-{}-{}", std::process::id(), crate::util::now()));
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let root = std::env::temp_dir().join(format!("wb-prefix-test-{}-{n}", std::process::id()));
         let pfx = root.join("pfx");
         std::fs::create_dir_all(pfx.join("dosdevices")).unwrap();
         std::fs::create_dir_all(pfx.join("drive_c/users/me")).unwrap();
@@ -236,6 +263,50 @@ mod tests {
         assert!(is_link_to(&pfx.join("dosdevices/z:"), Path::new("/")));
         let inside = pfx.join("drive_c/Program Files/App/app.exe");
         assert_eq!(prepare(&pfx, &inside, true).unwrap(), "C:\\Program Files\\App\\app.exe");
+        // Non-UTF-8 names are refused instead of being turned into a path to some other file.
+        use std::os::unix::ffi::OsStrExt;
+        let bad = Path::new("/opt").join(std::ffi::OsStr::from_bytes(b"g\xffame.exe"));
+        for sb in [true, false] {
+            assert!(prepare(&pfx, &bad, sb).unwrap_err().to_string().contains("not valid UTF-8"));
+        }
         std::fs::remove_dir_all(pfx.parent().unwrap()).unwrap();
+    }
+
+    /// A confined program can write any symlink into its prefix. The host-side
+    /// cleanup must not follow one out of the prefix and replace the user's own
+    /// symlinks (e.g. dotfiles in $HOME) with empty folders.
+    #[test]
+    fn planted_dosdevices_link_is_refused() {
+        let pfx = fake_prefix();
+        let elsewhere = pfx.parent().unwrap().join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::fs::remove_dir_all(pfx.join("dosdevices")).ok();
+        symlink(&elsewhere, pfx.join("dosdevices")).unwrap();
+        assert!(prepare(&pfx, Path::new("/opt/app/game.exe"), false).is_err());
+        assert!(std::fs::read_dir(&elsewhere).unwrap().next().is_none(), "nothing written through the link");
+    }
+
+    #[test]
+    fn home_folder_cleanup_does_not_follow_planted_links() {
+        let pfx = fake_prefix();
+        let outside = pfx.parent().unwrap().join("home");
+        std::fs::create_dir_all(outside.join("real")).unwrap();
+        symlink("/etc/hostname", outside.join(".bashrc")).unwrap();
+        symlink(&outside, pfx.join("drive_c/users/evil")).unwrap();
+        prepare(&pfx, Path::new("/opt/app/game.exe"), true).unwrap();
+        let kept = std::fs::read_link(outside.join(".bashrc")).ok();
+        // A planted `users` link is not followed either.
+        std::fs::rename(pfx.join("drive_c/users"), pfx.join("drive_c/users.old")).unwrap();
+        symlink(outside.join("real"), pfx.join("drive_c/users")).unwrap();
+        std::fs::create_dir_all(outside.join("real/u")).unwrap();
+        symlink("/etc/hostname", outside.join("real/u/link")).unwrap();
+        prepare(&pfx, Path::new("/opt/app/game.exe"), true).unwrap();
+        let kept2 = std::fs::read_link(outside.join("real/u/link")).ok();
+        let linked = pfx.parent().unwrap().join("pfx-link");
+        symlink(&pfx, &linked).unwrap();
+        assert!(prepare(&linked, Path::new("/opt/app/game.exe"), true).is_err(), "a symlinked prefix is refused");
+        std::fs::remove_dir_all(pfx.parent().unwrap()).unwrap();
+        assert_eq!(kept.as_deref(), Some(Path::new("/etc/hostname")), "symlink outside the prefix was replaced");
+        assert_eq!(kept2.as_deref(), Some(Path::new("/etc/hostname")), "followed a planted users link");
     }
 }

@@ -212,7 +212,7 @@ pub fn launch(paths: &Paths, cfg: &Config, app: &App, program: &Path, opts: &Opt
         Ok((code, sig)) => {
             session.exit_code = *code;
             session.signal = *sig;
-            log.line(&format!("exited code={code:?} signal={sig:?} after {}s", session.ended - started));
+            log.line(&format!("exited code={code:?} signal={sig:?} after {}s", session.ended.saturating_sub(started)));
         }
         Err(e) => {
             session.error = Some(e.to_string());
@@ -256,18 +256,55 @@ pub struct Running {
     pub start_ticks: u64,
 }
 
-struct RunFile(PathBuf);
+struct RunFile(PathBuf, u32);
 
 impl RunFile {
     fn create(paths: &Paths, app_id: &str, r: Running) -> Option<RunFile> {
         let p = paths.state.join("running").join(format!("{app_id}.json"));
-        crate::util::write_json(&p, &r).ok().map(|_| RunFile(p))
+        let pid = r.pid;
+        crate::util::write_json(&p, &r).ok().map(|_| RunFile(p, pid))
     }
 }
 
 impl Drop for RunFile {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+        // A later run of the same app may have replaced the file; leave its record alone.
+        let ours = std::fs::read(&self.0).ok().and_then(|b| serde_json::from_slice::<Running>(&b).ok()).is_some_and(|r| r.pid == self.1);
+        if ours {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+}
+
+/// A live run in this app's prefix that a new run would collide with. A confined run has a
+/// private wineserver, so any second run in the same prefix would start another server and
+/// both would write the registry files at once.
+fn prefix_conflict(paths: &Paths, app: &App, confined: bool) -> Result<Option<String>> {
+    let db = AppDb::load(paths)?;
+    let ids: Vec<String> = std::iter::once(app.id.clone()).chain(db.sharing_prefix(app).map(|a| a.id.clone())).collect();
+    Ok(ids.into_iter().find(|id| running(paths, id).is_some_and(|r| confined || r.confined)))
+}
+
+/// Lock on the prefix for the whole run: shared for unconfined runs, exclusive for sandboxed
+/// ones, so two launches started together cannot both pass `prefix_conflict` before either
+/// writes its run record. The kernel drops it when the process ends. None = held elsewhere.
+pub fn lock_prefix(app: &App, confined: bool) -> Result<Option<std::fs::File>> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::create_dir_all(&app.prefix).ctx(|| format!("creating {}", app.prefix.display()))?;
+    let path = app.prefix.join(".winbridge-lock");
+    // O_NOFOLLOW: the prefix folder is writable from inside the sandbox.
+    let f = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&path)
+        .ctx(|| format!("opening {}", path.display()))?;
+    let r = if confined { f.try_lock() } else { f.try_lock_shared() };
+    match r {
+        Ok(()) => Ok(Some(f)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(e)) => Err(format!("locking {}: {e}", path.display()).into()),
     }
 }
 
@@ -316,7 +353,11 @@ fn forward_signals(paths: &Paths, app_id: &str, confined: bool) {
                 None => std::process::exit(128 + sig),
                 Some((_, _, false)) if sig == libc::SIGINT => continue,
                 Some((paths, app_id, _)) => {
-                    let _ = stop(&paths, &app_id);
+                    // No run record to act on (not started yet, or it could not be written):
+                    // do what the signal would have done unblocked instead of ignoring it.
+                    if !matches!(stop(&paths, &app_id), Ok(true)) {
+                        std::process::exit(128 + sig);
+                    }
                 }
             }
         });
@@ -352,18 +393,26 @@ pub fn running(paths: &Paths, app_id: &str) -> Option<Running> {
 pub fn stop(paths: &Paths, app_id: &str) -> Result<bool> {
     let Some(r) = running(paths, app_id) else { return Ok(false) };
     // Tell the supervising process this exit was requested, for the log and history.
-    let _ = std::fs::write(paths.state.join("running").join(format!("{app_id}.stopped")), b"");
-    if r.confined {
-        // Killing bwrap kills its PID namespace (--die-with-parent).
-        let st = Command::new("kill").args(["-TERM", &r.pid.to_string()]).status()?;
-        if !st.success() {
-            return bail(format!("could not signal process {}", r.pid));
+    let marker = paths.state.join("running").join(format!("{app_id}.stopped"));
+    let _ = std::fs::write(&marker, b"");
+    let result = (|| {
+        if r.confined {
+            // Killing bwrap kills its PID namespace (--die-with-parent).
+            let st = Command::new("kill").args(["-TERM", &r.pid.to_string()]).status()?;
+            if !st.success() {
+                return bail(format!("could not signal process {}", r.pid));
+            }
+        } else {
+            let rt = runtime::discover(paths).into_iter().find(|x| x.id == r.runtime).ok_or_else(|| format!("runtime {} not found", r.runtime))?;
+            prefix::kill_server(&rt, &r.wineprefix);
         }
-    } else {
-        let rt = runtime::discover(paths).into_iter().find(|x| x.id == r.runtime).ok_or_else(|| format!("runtime {} not found", r.runtime))?;
-        prefix::kill_server(&rt, &r.wineprefix);
+        Ok(true)
+    })();
+    // A failed stop must not make the run's eventual exit look user-requested.
+    if result.is_err() {
+        let _ = std::fs::remove_file(&marker);
     }
-    Ok(true)
+    result
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -380,6 +429,18 @@ fn supervise(
     opts: &Options,
 ) -> Result<(Option<i32>, Option<i32>)> {
     let wineprefix = app.wineprefix();
+    // Before ensure/prepare: a refused run must not touch a prefix another run is using.
+    let isolation = settings.isolation.clone().unwrap_or_else(|| cfg.isolation.clone());
+    let confined = isolation == "bwrap";
+    let _prefix_lock = lock_prefix(app, confined)?;
+    let other = prefix_conflict(paths, app, confined)?;
+    if _prefix_lock.is_none() || other.is_some() {
+        let other = other.unwrap_or_else(|| "another WinBridge run".into());
+        return bail(format!(
+            "{other} is running in this prefix, and a sandboxed run keeps its own Wine server: a second server on the same prefix would corrupt it. Wait for it to end or `winbridge stop {other}`"
+        ));
+    }
+    prefix::check_links(&wineprefix)?;
     {
         let mut f = log.file.lock().map_err(|_| "log lock poisoned")?;
         let template = paths.data.join("templates").join(&rt.id).join("pfx");
@@ -412,8 +473,6 @@ fn supervise(
     };
     let cwd = program.parent().unwrap_or(Path::new("/"));
     let wait_all = opts.wait_all.unwrap_or(cfg.wait_for_prefix);
-    let isolation = settings.isolation.clone().unwrap_or_else(|| cfg.isolation.clone());
-    let confined = isolation == "bwrap";
     let mut cmd = if confined {
         let network = settings.network.unwrap_or(cfg.network);
         let spec = crate::sandbox::Spec {
@@ -675,6 +734,15 @@ fn desktop_text(s: &str) -> String {
     s.chars().filter(|c| !c.is_control()).collect::<String>().replace('\\', "\\\\")
 }
 
+/// Quote a path as one `Exec=` argument. `None` for characters that would need backslash escapes.
+pub fn exec_quote(path: &str) -> Option<String> {
+    if path.chars().any(|c| c.is_control() || "\"`$\\".contains(c)) {
+        return None;
+    }
+    // `%` starts a field code (%f, %u); a literal one is written `%%`.
+    Some(format!("\"{}\"", path.replace('%', "%%")))
+}
+
 pub fn icon_file(paths: &Paths, app_id: &str) -> PathBuf {
     paths.data.join("icons").join(format!("{app_id}.ico"))
 }
@@ -691,22 +759,20 @@ pub fn save_icon(paths: &Paths, app: &App) -> Option<PathBuf> {
 }
 
 pub fn write_desktop_entry(paths: &Paths, app: &App) -> Result<PathBuf> {
-    if std::env::var_os("WINBRIDGE_HOME").is_some() {
+    // Same rule as Paths: an empty WINBRIDGE_HOME means the real XDG dirs.
+    if std::env::var_os("WINBRIDGE_HOME").is_some_and(|h| !h.is_empty()) {
         // Test/portable mode: never touch the real desktop menu.
         return Ok(PathBuf::new());
     }
-    let me = std::env::current_exe()?;
-    let me = me.display().to_string();
-    if me.contains(['"', '`', '$', '\\', '\n']) {
-        return bail("winbridge's own path contains characters that are unsafe in a desktop entry");
-    }
+    let me = std::env::current_exe()?.to_str().and_then(exec_quote)
+        .ok_or("winbridge's own path contains characters that are unsafe in a desktop entry")?;
     let icon = save_icon(paths, app)
         .map(|p| p.display().to_string())
         .filter(|p| !p.contains(['\n', '\\']))
         .unwrap_or_else(|| "application-x-ms-dos-executable".into());
     let wm_class = app.exe.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
     let body = format!(
-        "[Desktop Entry]\nType=Application\nName={}\nComment=Windows application (WinBridge)\nExec=\"{me}\" run --app {}\nIcon={icon}\nCategories=X-WinBridge;\nStartupWMClass={}\nTerminal=false\n",
+        "[Desktop Entry]\nType=Application\nName={}\nComment=Windows application (WinBridge)\nExec={me} run --app {}\nIcon={icon}\nCategories=X-WinBridge;\nStartupWMClass={}\nTerminal=false\n",
         desktop_text(&app.name),
         app.id,
         desktop_text(&wm_class),
@@ -799,6 +865,40 @@ mod tests {
         println!("survived");
     }
 
+    /// Helper for `termination_is_not_swallowed_without_a_run_record`.
+    #[test]
+    #[ignore = "helper, run in a child process"]
+    fn signal_without_record_child() {
+        if std::env::var_os("WB_SIGNAL_CHILD").is_none() {
+            return;
+        }
+        let r = std::env::temp_dir().join(format!("wb-sig-norec-{}", std::process::id()));
+        let p = Paths { config: r.join("c"), data: r.join("d"), state: r.join("s"), cache: r.join("k") };
+        forward_signals(&p, "never-recorded", true);
+        unsafe { libc::kill(libc::getpid(), libc::SIGTERM) };
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        println!("survived");
+    }
+
+    #[test]
+    fn termination_is_not_swallowed_without_a_run_record() {
+        let mut c = Command::new(std::env::current_exe().unwrap());
+        c.args(["--exact", "launch::tests::signal_without_record_child", "--ignored", "--nocapture"]).env("WB_SIGNAL_CHILD", "1");
+        let set = term_signals();
+        // SAFETY: sigprocmask is async-signal-safe; set is a plain copied value.
+        unsafe {
+            use std::os::unix::process::CommandExt;
+            c.pre_exec(move || {
+                libc::sigprocmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+                Ok(())
+            });
+        }
+        let o = c.output().unwrap();
+        let out = String::from_utf8_lossy(&o.stdout);
+        assert_eq!(o.status.code(), Some(128 + libc::SIGTERM), "{out}");
+        assert!(!out.contains("survived"), "{out}");
+    }
+
     #[test]
     fn signals_reach_the_current_run_after_an_earlier_one() {
         let mut c = Command::new(std::env::current_exe().unwrap());
@@ -829,6 +929,72 @@ mod tests {
         let text = std::fs::read_to_string(&a.path).unwrap();
         std::fs::remove_dir_all(&r).unwrap();
         assert!(text.contains("first run") && text.contains("second run"), "{text}");
+    }
+
+    /// Two runs in one prefix where either is sandboxed would mean two wineservers on the same files.
+    #[test]
+    fn sandboxed_runs_do_not_share_a_live_prefix() {
+        let r = std::env::temp_dir().join(format!("wb-conflict-{}", std::process::id()));
+        let p = Paths { config: r.join("c"), data: r.join("d"), state: r.join("s"), cache: r.join("k") };
+        let app = |id: &str| App {
+            id: id.into(),
+            name: id.into(),
+            exe: "/x.exe".into(),
+            prefix: r.join("shared"),
+            kind: AppKind::Application,
+            arch: "x86-64".into(),
+            settings: Settings::default(),
+            installed_from: None,
+            created: 0,
+            last_run: None,
+        };
+        let (a, b) = (app("a"), app("b"));
+        AppDb { apps: vec![a.clone(), b.clone()] }.save(&p).unwrap();
+        let me = std::process::id();
+        let live = |confined| Running { pid: me, confined, runtime: "w".into(), wineprefix: a.wineprefix(), started: 0, start_ticks: proc_start(me).unwrap() };
+        // The lock alone refuses a second sandboxed run, even before any run record exists.
+        let held = lock_prefix(&b, true).unwrap();
+        assert!(held.is_some() && lock_prefix(&b, false).unwrap().is_none() && lock_prefix(&b, true).unwrap().is_none());
+        drop(held);
+        let shared = lock_prefix(&b, false).unwrap();
+        assert!(lock_prefix(&b, false).unwrap().is_some() && lock_prefix(&b, true).unwrap().is_none());
+        drop(shared);
+        let first = RunFile::create(&p, "a", live(false)).unwrap();
+        let unconfined_pair = prefix_conflict(&p, &b, false).unwrap();
+        let sandboxed_second = prefix_conflict(&p, &b, true).unwrap();
+        // A newer record of the same app survives the older run ending.
+        let second = RunFile::create(&p, "a", Running { pid: 1, ..live(true) }).unwrap();
+        drop(first);
+        let still_recorded = p.state.join("running/a.json").exists();
+        drop(second);
+        let removed = !p.state.join("running/a.json").exists();
+        std::fs::remove_dir_all(&r).unwrap();
+        assert_eq!(unconfined_pair, None, "unconfined runs share one wineserver");
+        assert_eq!(sandboxed_second.as_deref(), Some("a"));
+        assert!(still_recorded && removed);
+    }
+
+    #[test]
+    fn failed_stop_leaves_no_stopped_marker() {
+        let r = std::env::temp_dir().join(format!("wb-stopfail-{}", std::process::id()));
+        let p = Paths { config: r.join("c"), data: r.join("d"), state: r.join("s"), cache: r.join("k") };
+        let me = std::process::id();
+        let run = Running { pid: me, confined: false, runtime: "no-such-runtime".into(), wineprefix: r.join("pfx"), started: 0, start_ticks: proc_start(me).unwrap() };
+        let _f = RunFile::create(&p, "app", run).unwrap();
+        let res = stop(&p, "app");
+        let marker = p.state.join("running/app.stopped").exists();
+        drop(_f);
+        std::fs::remove_dir_all(&r).unwrap();
+        assert!(res.is_err());
+        assert!(!marker, "the run would later be recorded as stopped by the user");
+    }
+
+    #[test]
+    fn exec_paths_are_quoted_and_escaped() {
+        assert_eq!(exec_quote("/opt/100% free/winbridge").as_deref(), Some("\"/opt/100%% free/winbridge\""));
+        for bad in ["/a\"b", "/a$b", "/a`b", "/a\\b", "/a\nb"] {
+            assert!(exec_quote(bad).is_none(), "{bad}");
+        }
     }
 
     #[test]

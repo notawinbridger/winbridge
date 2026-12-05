@@ -71,6 +71,57 @@
   the page list was unreachable with Tab; callback errors were silent; failures reported only on stdout
   showed no message; the Applications list was rebuilt every 4 s; runtime actions could run twice;
   the Logs outcome column was pushed off-screen; 17 controls had no accessible name.
+- `restore --apply` copied files that `SHA256SUMS` did not list (an empty `SHA256SUMS` verified "0
+  files" and passed); it now refuses them, and refuses backup directories not owned by root or
+  writable by group/others.
+- `restore --apply` overwrote kernels and module trees in place and interleaved saving with
+  restoring, so a full disk or an interruption could leave a half-written kernel. All current files
+  are now saved first; then everything is copied alongside its target (a failed copy changes
+  nothing), flushed to disk, and renamed into place. A directory is renamed aside before the new
+  one takes its place, instead of being deleted first.
+- `restore --scope efi` found nothing when the EFI system partition is mounted at `/boot`, and never
+  restored systemd-boot's `loader/`. A restore with nothing to copy now fails instead of printing
+  "restored".
+- The "latest" backup (`restore`, `backup --verify`, `kmod install --apply`) was the last by name, not
+  by time, for two backups made on the same day.
+- `integrate --enable` accepted `/etc/binfmt.d/wine.conf` as a symlink to anything, not only
+  `/dev/null`, so Wine's rule won again after a reboot. It also unregistered Wine's rule before
+  registering WinBridge's, so a failed registration left no handler.
+- `integrate --enable --desktop <bad value>` changed binfmt_misc before rejecting the value.
+- A broken `config.json` made every command fail, including `doctor`, `backup`, `restore` and
+  `recovery`; `doctor` now reports it (and a broken `apps.json`) as a failed check.
+- An unknown `isolation` value in `config.json` (e.g. `Bwrap`) silently ran programs unconfined; it is
+  now an error.
+- `doctor` reported a kernel backup as OK when none was of the running kernel (which
+  `kmod install --apply` requires).
+- `kmod install|remove --apply` said "Nothing was changed" when the first command failed part-way;
+  a failed removal suggested running the removal again as the undo.
+- `configure` silently ignored per-app options with `--global` and global options with an app;
+  `--wine-debug -all` was rejected as an unknown option; `backup --json` without `--list` created a
+  backup.
+- A relative `WINBRIDGE_HOME` was stored as relative prefix paths in `apps.json`.
+- `remove` asked to confirm deleting the prefix when another application shares it, although the
+  shared prefix is kept.
+- On systems where `/home` is a symlink (Fedora Atomic), a program saved directly in `~` could
+  still expose all of home to the sandbox: the check compared the resolved program folder with the
+  unresolved `$HOME`.
+- A refused second run on a shared prefix had already changed it (drive mappings, `wineboot`); the
+  check now comes first, and a lock on the prefix closes the window between two launches started
+  together. `configure --winecfg` respects it, too.
+- A symlinked `pfx/dosdevices`, or a symlinked `pfx` before the prefix was created, aimed host-side
+  changes outside the prefix.
+- An invalid `isolation` in `config.json` could not be fixed with `configure --global`.
+- `integrate --enable` wrote the boot-time rule and Wine mask before registering; a failed
+  registration left Wine's rule masked at the next boot.
+- Kernel module: an exec whose path the interpreter cannot open (`execveat` with `O_CLOEXEC`) is
+  now refused before a runner is opened, as binfmt_misc does.
+- `install.sh`: an upgrade builds the new module before removing the old one, so a kernel that cannot
+  build it keeps a working module; a failed `dkms remove` no longer deletes that version's sources
+  (which left dkms unable to remove it ever); root builds and installs the module from its own copy
+  of the sources, taken right after the clone, and refuses symlinks there; runner paths found on
+  `PATH` that the module would refuse are left out of its options.
+- GUI: `tst_gui` refuses to run without a throwaway `WINBRIDGE_HOME`; `tests/run.sh` prints its usage
+  when the CLI was not built.
 
 ## 0.6.0 (unreleased)
 

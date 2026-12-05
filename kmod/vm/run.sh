@@ -9,7 +9,7 @@ usage: $0 [--kernel IMAGE] [--kver VERSION] [--ko MODULE.ko] [--no-module] [--ti
   --kernel   kernel image to boot (default /boot/vmlinuz-linux)
   --kver     kernel release (default: read from the image with file(1), else uname -r)
   --ko       prebuilt module (default: kmod/winbridge_binfmt.ko, built with
-             make -C kmod KDIR=/usr/lib/modules/<kver>/build)
+             make -C kmod KDIR=/lib/modules/<kver>/build)
   --no-module  boot without the module; run only the module-independent checks
   --timeout  QEMU wall-clock limit (default 180)
 EOF
@@ -53,7 +53,7 @@ if [ "$NO_MODULE" = 0 ]; then
 	if [ -z "$KO" ]; then
 		[ -f "$KMOD_DIR/winbridge_binfmt.c" ] && [ -f "$KMOD_DIR/Makefile" ] ||
 			die "module sources not found in $KMOD_DIR (winbridge_binfmt.c, Makefile); use --no-module to test the harness alone"
-		KDIR=/usr/lib/modules/$KVER/build
+		KDIR=/lib/modules/$KVER/build
 		[ -d "$KDIR" ] || die "kernel headers for $KVER not found at $KDIR"
 		# always run make: it is incremental, and kbuild rebuilds when KDIR changes
 		make -C "$KMOD_DIR" KDIR="$KDIR" >&2 || die "module build failed"

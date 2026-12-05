@@ -41,9 +41,22 @@ impl Default for Config {
 
 impl Config {
     pub fn load(p: &Paths) -> Result<Config> {
+        let c: Config = read_json(&p.config_file())?;
+        // Launch confines only on the exact string "bwrap"; a hand-edited typo must not run unconfined.
+        if !ISOLATION_MODES.contains(&c.isolation.as_str()) {
+            return bail(format!("{}: invalid isolation '{}' (use none or bwrap)", p.config_file().display(), c.isolation));
+        }
+        Ok(c)
+    }
+    /// Without the isolation check: `configure --global` must still be able to show and fix a
+    /// bad value. It saves only valid configs.
+    pub fn load_unchecked(p: &Paths) -> Result<Config> {
         read_json(&p.config_file())
     }
     pub fn save(&self, p: &Paths) -> Result<()> {
+        if !ISOLATION_MODES.contains(&self.isolation.as_str()) {
+            return bail(format!("invalid isolation '{}' (set it with: winbridge configure --global --isolation none|bwrap)", self.isolation));
+        }
         write_json(&p.config_file(), self)
     }
 }
@@ -296,6 +309,24 @@ mod tests {
         assert_eq!(id, app_id(Path::new("/home/u/Games/Some Game.exe")));
         assert!(id.starts_with("some-game-"));
         assert!(id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'));
+    }
+
+    #[test]
+    fn config_load_rejects_unknown_isolation() {
+        let r = std::env::temp_dir().join(format!("wb-cfg-{}", std::process::id()));
+        let p = Paths { config: r.join("c"), data: r.join("d"), state: r.join("s"), cache: r.join("k") };
+        std::fs::create_dir_all(&p.config).unwrap();
+        std::fs::write(p.config_file(), r#"{"isolation": "Bwrap"}"#).unwrap();
+        assert!(Config::load(&p).unwrap_err().to_string().contains("invalid isolation 'Bwrap'"));
+        // ...but it can still be read and fixed, and is never saved while invalid.
+        let mut c = Config::load_unchecked(&p).unwrap();
+        assert!(c.save(&p).is_err());
+        c.isolation = "none".into();
+        c.save(&p).unwrap();
+        assert_eq!(Config::load(&p).unwrap().isolation, "none");
+        std::fs::write(p.config_file(), r#"{"isolation": "bwrap"}"#).unwrap();
+        assert_eq!(Config::load(&p).unwrap().isolation, "bwrap");
+        std::fs::remove_dir_all(r).unwrap();
     }
 
     #[test]

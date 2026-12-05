@@ -141,7 +141,7 @@ winbridge install ~/Downloads/setup.exe --name "My App"
 winbridge run --app "My App"
 winbridge run --prefix-of "My App" ~/Downloads/vc_redist.x64.exe
 winbridge configure "My App" --runtime wine-system --dll d3d9=n,b --env DXVK_HUD=1
-winbridge configure --global --sandbox off
+winbridge configure --global --sandbox off --wine-debug -all
 winbridge logs "My App"
 winbridge remove "My App"
 ```

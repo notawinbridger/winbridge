@@ -94,6 +94,7 @@ Page {
         }
 
         ListView {
+            clip: true
             Layout.fillWidth: true
             Layout.fillHeight: true
             model: page.report ? page.report.dependencies : []

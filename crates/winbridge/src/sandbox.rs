@@ -58,10 +58,22 @@ fn push_paths(v: &mut Vec<OsString>, flag: &str, a: &Path, b: &Path) {
     v.push(b.into());
 }
 
+/// Whether binding `dir` would expose `home`. Compares both as given and resolved: on Fedora
+/// Atomic /home links to /var/home, and the program dir arrives canonicalized.
+fn contains_home(home: &Path, dir: &Path) -> bool {
+    let real = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    let (h, d) = (real(home), real(dir));
+    [home, h.as_path()].iter().any(|x| x.starts_with(dir) || x.starts_with(&d))
+}
+
 /// bwrap arguments (everything before `--`).
 pub fn args(spec: &Spec) -> Result<Vec<OsString>> {
     if spec.prefix_dir.starts_with("/usr") || spec.prefix_dir == Path::new("/") {
         return bail("refusing to sandbox with a prefix inside /usr");
+    }
+    // The prefix is bound read-write last; one that contains $HOME would make all of it writable.
+    if contains_home(&home(), spec.prefix_dir) {
+        return bail(format!("refusing to sandbox with prefix {}: it contains your home directory", spec.prefix_dir.display()));
     }
     let mut a: Vec<OsString> = Vec::new();
     // --new-session: no TIOCSTI keystroke injection into the calling terminal.
@@ -140,6 +152,13 @@ pub fn args(spec: &Spec) -> Result<Vec<OsString>> {
         }
     }
     if let Some(d) = spec.program_dir {
+        // Binding the program's folder must not expose all of $HOME (program saved directly in ~, or in / or /home).
+        if contains_home(&h, d) {
+            return bail(format!(
+                "refusing to sandbox {}: the program's folder contains your home directory and would expose all of it. Move the program into a folder of its own",
+                d.display()
+            ));
+        }
         push_paths(&mut a, "--ro-bind", d, d);
     }
     // Last, so it wins over the tmpfs $HOME it lives in.
@@ -219,9 +238,11 @@ mod tests {
             return;
         }
         let rt = fake_rt();
-        let dir = std::env::temp_dir();
+        let dir = std::env::temp_dir().join(format!("wb-env-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
         let spec = Spec { runtime: &rt, prefix_dir: &dir, program_dir: None, network: false, controllers: false, cwd: &dir };
         let o = command(&spec, Path::new("/usr/bin/env"), &[], false).unwrap().output().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
         let out = String::from_utf8_lossy(&o.stdout);
         assert!(out.lines().any(|l| l.starts_with("PATH=")), "{out}");
         assert!(out.lines().any(|l| l.starts_with("WB_WINESERVER=")), "{out}");
@@ -325,6 +346,39 @@ if w:
         std::fs::remove_file(&x).unwrap();
         let out = String::from_utf8_lossy(&o.stdout);
         assert!(out.contains("xauth-visible"), "{out}{}", String::from_utf8_lossy(&o.stderr));
+    }
+
+    #[test]
+    fn program_dir_containing_home_is_refused() {
+        let rt = fake_rt();
+        let h = home();
+        let games = h.join("Games");
+        let spec = |d| Spec { runtime: &rt, prefix_dir: Path::new("/tmp/wb-x"), program_dir: Some(d), network: false, controllers: false, cwd: d };
+        for d in [h.as_path(), Path::new("/")] {
+            assert!(args(&spec(d)).is_err(), "{}", d.display());
+        }
+        if let Some(parent) = h.parent() {
+            assert!(args(&spec(parent)).is_err());
+        }
+        assert!(args(&spec(&games)).is_ok());
+        let prefix = |d| Spec { runtime: &rt, prefix_dir: d, program_dir: None, network: false, controllers: false, cwd: d };
+        assert!(args(&prefix(&h)).is_err(), "prefix containing home");
+        assert!(args(&prefix(&games)).is_ok());
+    }
+
+    #[test]
+    fn symlinked_home_is_still_recognised() {
+        let d = std::env::temp_dir().join(format!("wb-symhome-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("var/home/u/Games")).unwrap();
+        std::os::unix::fs::symlink(d.join("var/home"), d.join("home")).unwrap();
+        let home = d.join("home/u");
+        assert!(contains_home(&home, &d.join("var/home/u")), "canonical program dir");
+        assert!(contains_home(&home, &d.join("var/home")));
+        assert!(contains_home(&home, &d.join("home/u")));
+        assert!(!contains_home(&home, &d.join("var/home/u/Games")));
+        assert!(!contains_home(&home, &d.join("home/u/Games")));
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]

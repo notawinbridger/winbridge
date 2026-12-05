@@ -1,0 +1,5 @@
+#!/bin/sh
+# Stand-in CLI for tests/fake/split_utf8.qml: one UTF-8 character ("ä") split across two stderr writes.
+printf '\303' >&2
+sleep 0.3
+printf '\244\n' >&2

@@ -22,7 +22,7 @@
 - [x] Icon extraction from PE resources (RT_GROUP_ICON to .ico) for menu entries
 - [x] Qt 6 / QML GUI driven by `winbridge … --json`: apps, inspect, runtimes,
       logs, system (kernel/binfmt/backups/recovery/doctor), settings
-- [x] Automated GUI tests (Qt Quick Test, 9 cases against the real CLI: `gui/tests/run.sh`)
+- [x] Automated GUI tests (Qt Quick Test, 27 cases against the real CLI plus 1 against a fake CLI: `gui/tests/run.sh`)
 - [x] Proton tested end to end with GE-Proton11-14 (unconfined and under bwrap)
 
 ## Milestone 3: isolation and robustness (done, except as noted)

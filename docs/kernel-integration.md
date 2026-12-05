@@ -79,9 +79,16 @@ depends on the module.
 - `.msi` is decided by the name that was executed: a symlink `x.msi`
   pointing at an OLE file counts, a symlink without `.msi` does not.
 - Kernels: built and VM-tested on 6.18 and 7.3. The kernel APIs it uses were
-  checked against the 5.15, 6.1 and 6.13 sources (a version guard covers the
-  6.14 rename of `allow_write_access`), so 5.15 or newer should build; that
-  is not tested.
+  checked against the 5.10, 6.10 to 6.14 and stable-branch sources, so 5.10 or
+  newer should build; that is not tested. Releasing a runner it opened but did
+  not use must undo exactly what `open_exec()` did, and that changed several
+  times: `exe_file_allow_write_access()` where the header defines
+  `FMODE_FSNOTIFY_HSM` (6.14+, and the 5.10.y, 5.15.y, 6.1.y and 6.12.105+
+  stable backports), nothing on 6.11.0 to 6.11.10 and 6.12.0 to 6.12.1 (those
+  never denied writes during exec), `allow_write_access()` otherwise. Getting
+  it wrong leaves the runner's `i_writecount` raised for good; where exec
+  denies writes, the runner then fails with `ETXTBSY` and every program falls
+  through to the next runner.
 - Where binfmt_misc is built as a module (not on Arch, where it is built in)
   and loads after `winbridge_binfmt`, it is consulted first, so a binfmt_misc
   `MZ` rule (e.g. Wine's) takes PE files before the module. Not verified on
@@ -205,8 +212,13 @@ It needs network access to the repository (or a local path for `--repo`).
   openSUSE, Alpine and Void. Elsewhere it says what to install. Package
   commands run only after you confirm, with the terminal as input (safe
   when the installer is piped into `sh`).
-- Under Secure Boot or lockdown it needs DKMS, which signs the module with
-  its own key; enrol that key once with `mokutil --import /var/lib/dkms/mok.pub`.
+- Under Secure Boot, lockdown or `module.sig_enforce=1` it needs DKMS, which
+  signs the module with its own key; enrol that key once with
+  `mokutil --import /var/lib/dkms/mok.pub`.
+- Running it again upgrades: it builds the new version for the running kernel
+  first, and only then removes every earlier version of the module from DKMS
+  and `/usr/src`, so a failed build leaves the working module in place. WinBridge files from an earlier `--prefix`
+  stay in the list of installed files, so `uninstall` still removes them.
 - `--interpreter PATH` when `winbridge-exec` is somewhere unusual. A `wine`
   found in `PATH` outside the default list is added to the front of the
   `wine` list. Both go to `/etc/modprobe.d/winbridge.conf`, only when they

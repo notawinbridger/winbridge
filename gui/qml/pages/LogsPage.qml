@@ -48,6 +48,7 @@ Page {
         orientation: Qt.Vertical
 
         ListView {
+            clip: true
             SplitView.preferredHeight: 220
             model: page.sessions
             delegate: ItemDelegate {

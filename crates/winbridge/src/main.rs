@@ -141,7 +141,8 @@ enum Cmd {
         verify: Option<String>,
         #[arg(long)]
         list: bool,
-        #[arg(long)]
+        /// With --list: print JSON
+        #[arg(long, requires = "list")]
         json: bool,
     },
     /// Show what a restore would do; with --apply, restore from a backup (root)
@@ -264,18 +265,18 @@ struct ConfigureArgs {
     #[arg(long)]
     runtime: Option<String>,
     /// DLL override NAME=MODE (MODE: n, b, n,b, b,n, or empty to disable)
-    #[arg(long = "dll", value_name = "NAME=MODE")]
+    #[arg(long = "dll", value_name = "NAME=MODE", conflicts_with = "global")]
     dlls: Vec<String>,
-    #[arg(long = "remove-dll", value_name = "NAME")]
+    #[arg(long = "remove-dll", value_name = "NAME", conflicts_with = "global")]
     remove_dlls: Vec<String>,
-    #[arg(long = "env", value_name = "KEY=VALUE")]
+    #[arg(long = "env", value_name = "KEY=VALUE", conflicts_with = "global")]
     envs: Vec<String>,
-    #[arg(long = "unset-env", value_name = "KEY")]
+    #[arg(long = "unset-env", value_name = "KEY", conflicts_with = "global")]
     unset_envs: Vec<String>,
     /// Program argument (repeatable; replaces the saved list)
-    #[arg(long = "arg", allow_hyphen_values = true)]
+    #[arg(long = "arg", allow_hyphen_values = true, conflicts_with = "global")]
     args: Vec<String>,
-    #[arg(long)]
+    #[arg(long, conflicts_with = "global")]
     clear_args: bool,
     /// on, off, or default
     #[arg(long)]
@@ -287,27 +288,27 @@ struct ConfigureArgs {
     #[arg(long)]
     network: Option<String>,
     /// Game controllers inside the bwrap sandbox: on, off, or default
-    #[arg(long)]
+    #[arg(long, conflicts_with = "global")]
     controllers: Option<String>,
     /// Use another application's prefix (saves disk space; settings stay separate)
-    #[arg(long, value_name = "APP")]
+    #[arg(long, value_name = "APP", conflicts_with = "global")]
     share_prefix_with: Option<String>,
     /// Program to start (host path, e.g. inside the prefix's drive_c)
-    #[arg(long)]
+    #[arg(long, conflicts_with = "global")]
     exe: Option<PathBuf>,
-    #[arg(long)]
+    #[arg(long, conflicts_with = "global")]
     name: Option<String>,
     /// Open Wine's configuration dialog for this app's prefix
-    #[arg(long)]
+    #[arg(long, conflicts_with = "global")]
     winecfg: bool,
-    /// Global: WINEDEBUG value
-    #[arg(long)]
+    /// Global: WINEDEBUG value (e.g. -all; values start with - or +)
+    #[arg(long, requires = "global", conflicts_with = "app", allow_hyphen_values = true)]
     wine_debug: Option<String>,
     /// Global: prefer Proton for Direct3D programs (on/off)
-    #[arg(long)]
+    #[arg(long, requires = "global", conflicts_with = "app")]
     prefer_proton: Option<String>,
     /// Global: wait for all prefix processes after a run (on/off)
-    #[arg(long)]
+    #[arg(long, requires = "global", conflicts_with = "app")]
     wait: Option<String>,
     #[arg(long)]
     json: bool,
@@ -439,7 +440,7 @@ fn cmd_inspect(paths: &Paths, cfg: &Config, file: &Path, json: bool) -> Result<(
 
 fn cmd_configure(paths: &Paths, a: ConfigureArgs) -> Result<()> {
     if a.global {
-        let mut cfg = Config::load(paths)?;
+        let mut cfg = Config::load_unchecked(paths)?;
         let before = serde_json::to_value(&cfg)?;
         if let Some(r) = a.runtime {
             cfg.default_runtime = if r == "auto" { None } else { Some(r) };
@@ -568,6 +569,8 @@ fn cmd_configure(paths: &Paths, a: ConfigureArgs) -> Result<()> {
         let cfg = Config::load(paths)?;
         let rt = runtime::discover(paths).into_iter().find(|r| Some(&r.id) == app.settings.runtime.as_ref()).or_else(|| runtime::discover(paths).into_iter().next()).ok_or("no runtime")?;
         winbridge::launch::refuse_root()?;
+        // Host winecfg starts a Wine server; not while a sandboxed run has its own on this prefix.
+        let _lock = winbridge::launch::lock_prefix(&app, false)?.ok_or("a sandboxed run is using this prefix; wait for it to end")?;
         let st = std::process::Command::new(&rt.wine).arg("winecfg").envs(winbridge::prefix::base_env(&rt, &app.wineprefix(), &cfg.wine_debug)).status()?;
         eprintln!("winecfg exited: {st}");
     }
@@ -656,7 +659,9 @@ fn cmd_kmod(cmd: KmodCmd) -> Result<()> {
         println!("dry run. Re-run with --apply as root: sudo winbridge {what}");
         return Ok(());
     }
-    kmod::apply(what, &plan, &facts, "sudo winbridge kmod remove --apply")?;
+    // A half-done install is undone by remove; a half-done removal by installing again.
+    let undo = if install { "sudo winbridge kmod remove --apply" } else { "sudo winbridge kmod install --apply" };
+    kmod::apply(what, &plan, &facts, undo)?;
     println!("done");
     Ok(())
 }
@@ -735,7 +740,12 @@ fn real_main() -> Result<i32> {
         };
     }
     let cli = Cli::parse();
-    let cfg = Config::load(&paths)?;
+    // Only these read the global settings. The others (doctor, backup, restore, recovery, kmod, ...)
+    // must keep working with a broken config.json; doctor reports it.
+    let cfg = match &cli.cmd {
+        Cmd::Run { .. } | Cmd::Open { .. } | Cmd::Install { .. } | Cmd::Inspect { .. } | Cmd::Runtimes { .. } | Cmd::Redist { .. } => Config::load(&paths)?,
+        _ => Config::default(),
+    };
     match cli.cmd {
         Cmd::Run { file, app, prefix_of, verbose, no_wait, args } => {
             return cmd_run(&paths, &cfg, file, app, prefix_of, opts(args, verbose, no_wait));
@@ -973,7 +983,15 @@ fn real_main() -> Result<i32> {
             let db = AppDb::load(&paths)?;
             let a = db.find(&app)?.clone();
             let size = human_size(winbridge::util::dir_size(&a.prefix));
-            let what = if keep_prefix { "unregister".to_string() } else { format!("delete {} ({size}), including everything installed in it", a.prefix.display()) };
+            // launch::remove keeps a prefix other apps use; say so instead of announcing a deletion.
+            let shared: Vec<&str> = db.sharing_prefix(&a).map(|o| o.id.as_str()).collect();
+            let what = if keep_prefix {
+                "unregister".to_string()
+            } else if !shared.is_empty() {
+                format!("unregister (prefix {} is kept: shared with {})", a.prefix.display(), shared.join(", "))
+            } else {
+                format!("delete {} ({size}), including everything installed in it", a.prefix.display())
+            };
             if !yes && !confirm(&format!("Remove '{}': {what}?", a.name)) {
                 return bail("cancelled (use --yes in scripts)");
             }
@@ -1042,12 +1060,14 @@ fn real_main() -> Result<i32> {
             }
         }
         Cmd::Integrate { enable, disable, desktop, json } => {
+            // Validate before --enable/--disable change anything.
+            let desktop = desktop.as_deref().map(on_off).transpose()?;
             if enable {
                 system::integrate_enable()?;
             } else if disable {
                 system::integrate_disable()?;
             }
-            match desktop.as_deref().map(on_off).transpose()? {
+            match desktop {
                 Some(true) => winbridge::desktop::enable()?,
                 Some(false) => winbridge::desktop::disable()?,
                 None => {}

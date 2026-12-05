@@ -59,7 +59,16 @@ sudo winbridge restore --scope kernel --apply
 ```
 
 Current files are saved to `<BACKUP>/pre-restore-<time>/` before anything is
-overwritten. The available scopes are `kernel`, `grub`, `efi` and `all`.
+overwritten. Then every file is first copied next to its target; if any copy
+fails (for example a full `/boot`), the copies are deleted and nothing changes.
+Only after all copies are flushed to disk are they renamed into place, so a
+restore never mixes an old kernel with a new initramfs or leaves a half-written
+file (this needs free space for one extra copy of everything restored on each
+target filesystem).
+`--apply` refuses a backup directory that is not owned by root or is writable by
+group or others, and any file to restore that `SHA256SUMS` does not list. The
+available scopes are `kernel`, `grub`, `efi` (`EFI/` and systemd-boot's
+`loader/` on the EFI system partition) and `all`.
 
 Manual equivalent, without WinBridge:
 

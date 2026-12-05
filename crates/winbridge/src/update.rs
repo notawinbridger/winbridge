@@ -68,9 +68,14 @@ pub(crate) fn download(url: &str, out: &Path) -> Result<String> {
     Ok(String::from_utf8_lossy(&o.stdout).trim().to_string())
 }
 
+/// Release tags name a URL path segment, the runtime directory and the cached tarball.
+fn valid_tag(t: &str) -> bool {
+    !t.is_empty() && !t.starts_with('.') && t.chars().all(|c| c.is_ascii_alphanumeric() || "-._".contains(c))
+}
+
 pub fn ge_release(tag: Option<&str>) -> Result<Release> {
     let url = match tag {
-        Some(t) if t.chars().all(|c| c.is_ascii_alphanumeric() || "-._".contains(c)) => format!("{GE_API}/tags/{t}"),
+        Some(t) if valid_tag(t) => format!("{GE_API}/tags/{t}"),
         Some(t) => return bail(format!("invalid release tag '{t}'")),
         None => format!("{GE_API}/latest"),
     };
@@ -80,7 +85,7 @@ pub fn ge_release(tag: Option<&str>) -> Result<Release> {
 /// Pick the x86-64 tarball and its checksum file from a release.
 pub fn ge_assets(r: &Release) -> Result<(&Asset, &Asset)> {
     // The tag comes from the network and names the runtime directory and the cached tarball.
-    if r.tag_name.is_empty() || r.tag_name.starts_with('.') || !r.tag_name.chars().all(|c| c.is_ascii_alphanumeric() || "-._".contains(c)) {
+    if !valid_tag(&r.tag_name) {
         return bail(format!("refusing release with unexpected tag name '{}'", r.tag_name));
     }
     let arch = std::env::consts::ARCH;
@@ -382,6 +387,10 @@ mod tests {
             let a = |n: String| Asset { browser_download_url: format!("https://x/{n}"), name: n, size: 1 };
             let r = Release { tag_name: tag.into(), assets: vec![a(format!("{tag}-{arch}.tar.gz")), a(format!("{tag}-{arch}.sha512sum"))] };
             assert!(ge_assets(&r).is_err(), "{tag}");
+        }
+        // User-given tags are checked the same way, before any request (`/tags/..` would reach `/releases`).
+        for tag in ["..", ".", "", "a/b"] {
+            assert!(ge_release(Some(tag)).unwrap_err().to_string().contains("invalid release tag"), "{tag}");
         }
     }
 }

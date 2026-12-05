@@ -80,9 +80,22 @@ static struct file *open_runner(int n, int *idx)
 /* Release an open_exec() file that did not become bprm->interpreter (fs/exec.c do_close_execat()). */
 static void put_runner(struct file *file)
 {
-	/* Renamed in v6.14 (fs/exec.c do_close_execat); older distro kernels (5.15, 6.1, 6.8) use the old name. */
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 14, 0)
+	/*
+	 * Undo exactly what open_exec() did; checked against fs/exec.c of each tree.
+	 * exe_file_*() came with FMODE_FSNOTIFY_HSM in v6.14 and in the 5.10.y,
+	 * 5.15.y, 6.1.y and 6.12.105+ stable backports (6.6.y has the helper but no
+	 * HSM, so plain allow_write_access() is the same there). v6.11..v6.11.10
+	 * and v6.12..v6.12.1 took no write denial at all (commit 2a010c412853,
+	 * reverted in 6.11.11, 6.12.2 and 6.13): allowing there would raise
+	 * i_writecount for good.
+	 */
+#if defined(FMODE_FSNOTIFY_HSM)
 	exe_file_allow_write_access(file);
+#elif (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 11, 0) && \
+       LINUX_VERSION_CODE < KERNEL_VERSION(6, 11, 11)) || \
+      (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 12, 0) && \
+       LINUX_VERSION_CODE < KERNEL_VERSION(6, 12, 2))
+	/* nothing to undo */
 #else
 	allow_write_access(file);
 #endif
@@ -116,6 +129,14 @@ static int load_winbridge(struct linux_binprm *bprm)
 		return -ENOEXEC;
 
 	/*
+	 * The interpreter has to be able to open the program by path. Checked before
+	 * a runner is opened, as binfmt_misc does, so the common failure never needs
+	 * put_runner() (whose write-access rules vary between kernel builds).
+	 */
+	if (bprm->interp_flags & BINPRM_FLAGS_PATH_INACCESSIBLE)
+		return -ENOENT;
+
+	/*
 	 * Opened before bprm is modified, so -ENOEXEC still lets the next handler
 	 * try. DLLs only go to WinBridge: plain Wine cannot run them.
 	 */
@@ -126,11 +147,6 @@ static int load_winbridge(struct linux_binprm *bprm)
 	is_wine = r >= first_wine;
 
 	pr_debug("%s: kind %d -> %s\n", bprm->interp, kind, run);
-
-	/* The interpreter has to be able to open the program by path. */
-	retval = -ENOENT;
-	if (bprm->interp_flags & BINPRM_FLAGS_PATH_INACCESSIBLE)
-		goto out;
 
 	/* argv is built back to front: drop argv[0], push path, [msiexec /i,] runner. */
 	retval = remove_arg_zero(bprm);

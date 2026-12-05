@@ -30,6 +30,7 @@
 #define PARAM_PATH "/sys/module/winbridge_binfmt/parameters/interpreter"
 #define NOBODY 65534
 #define FAKE_EXIT 42
+#define FAR_LFANEW 0x1000	/* e_lfanew of /t/far.exe, far past BINPRM_BUF_SIZE */
 
 static int failures;
 
@@ -110,7 +111,7 @@ static unsigned int lfanew(const char *path)
 static void make_files(void)
 {
 	static const unsigned char ole[8] = { 0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1 };
-	unsigned char msi[512] = { 0 }, stub[128] = { 0 };
+	unsigned char msi[512] = { 0 }, stub[128] = { 0 }, far[FAR_LFANEW + 512] = { 0 };
 	const char *x64 = "/samples/x64.exe";
 	unsigned int pe = lfanew(x64);
 	size_t len;
@@ -141,8 +142,19 @@ static void make_files(void)
 	copy(x64, "/t/trunc-sig.exe", pe + 2);
 	copy(x64, "/t/trunc-opt.exe", pe + 24 + 16);
 
-	/* valid PE with machine patched to ARM64 (0xAA64) */
 	buf = slurp(x64, &len);
+
+	/* NT headers moved past bprm->buf (e_lfanew 0x1000): the module has to kernel_read() them */
+	if (len < pe + sizeof(far) - FAR_LFANEW)
+		die("sample too small for far.exe");
+	memcpy(far, buf, 0x40);
+	far[0x3c] = FAR_LFANEW & 0xff;
+	far[0x3d] = FAR_LFANEW >> 8;
+	memcpy(far + FAR_LFANEW, buf + pe, sizeof(far) - FAR_LFANEW);
+	spit("/t/far.exe", far, sizeof(far), 0755);
+	spit("/t/far-trunc.exe", far, FAR_LFANEW + 24 + 16, 0755);
+
+	/* valid PE with machine patched to ARM64 (0xAA64) */
 	buf[pe + 4] = 0x64;
 	buf[pe + 5] = 0xAA;
 	spit("/t/arm64.exe", buf, len, 0755);
@@ -320,7 +332,8 @@ static void all_enoexec(const char *suffix)
 {
 	static const char *files[] = { "/t/x64.exe", "/t/x64.dll", "/t/i386.exe", "/t/x.msi",
 				       "/t/UPPER.MSI", "/t/x.doc", "/t/dos-stub.exe", "/t/trunc-sig.exe",
-				       "/t/trunc-opt.exe", "/t/native.dll", "/t/arm64.exe", NULL };
+				       "/t/trunc-opt.exe", "/t/native.dll", "/t/arm64.exe", "/t/far.exe",
+				       "/t/far-trunc.exe", NULL };
 	char name[128];
 
 	for (int i = 0; files[i]; i++) {
@@ -395,6 +408,12 @@ static void execveat_checks(void)
 		fail("runner-released-after-enoent", "open %s for writing: %s", INTERP, strerror(errno));
 	if (fd >= 0)
 		close(fd);
+	/* ...and released only once: a raised i_writecount makes exec of the runner fail with ETXTBSY */
+	{
+		const char *want[] = { "argv0-ignored", "a1", "a 2", NULL };
+
+		expect_argv("runner-execs-after-enoent", INTERP, want);
+	}
 
 	fd = open("/t/x64.exe", O_RDONLY);
 	if (fd < 0)
@@ -614,6 +633,7 @@ int main(void)
 		expect_interp("pe-exe-x64", "/t/x64.exe");
 		expect_interp("pe-dll-x64", "/t/x64.dll");
 		expect_interp("pe-exe-i386", "/t/i386.exe");
+		expect_interp("pe-headers-past-buf", "/t/far.exe");
 		expect_interp("msi", "/t/x.msi");
 		expect_interp("msi-uppercase", "/t/UPPER.MSI");
 		expect_errno("ole-doc-enoexec", "/t/x.doc", ENOEXEC);
@@ -622,6 +642,7 @@ int main(void)
 		expect_errno("trunc-opt-enoexec", "/t/trunc-opt.exe", ENOEXEC);
 		expect_errno("native-subsys-enoexec", "/t/native.dll", ENOEXEC);
 		expect_errno("arm64-enoexec", "/t/arm64.exe", ENOEXEC);
+		expect_errno("far-trunc-enoexec", "/t/far-trunc.exe", ENOEXEC);
 		unaffected_checks("loaded");
 		expect_errno("noexec-mount-pe-eacces", "/nx/x64.exe", EACCES);
 		setuid_pe();

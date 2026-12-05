@@ -60,6 +60,7 @@ Page {
             text: qsTr("No profiles installed.")
         }
         ListView {
+            clip: true
             Layout.fillWidth: true
             Layout.fillHeight: true
             model: page.profiles
@@ -76,11 +77,15 @@ Page {
                         Label {
                             text: row.prof.name
                             font.bold: true
+                            elide: Text.ElideRight
+                            Layout.fillWidth: true
                         }
                         Label {
                             text: qsTr("matches %1").arg(row.prof.exe_name || row.prof.sha256)
                             color: palette.placeholderText
                             font.pixelSize: 12
+                            elide: Text.ElideRight
+                            Layout.fillWidth: true
                         }
                         Label {
                             text: JSON.stringify(row.prof.settings)

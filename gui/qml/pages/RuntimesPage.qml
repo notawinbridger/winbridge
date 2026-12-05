@@ -68,6 +68,7 @@ Page {
         }
 
         ListView {
+            clip: true
             Layout.fillWidth: true
             Layout.preferredHeight: Math.min(contentHeight, 320)
             model: page.runtimes

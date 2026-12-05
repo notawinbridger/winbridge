@@ -87,10 +87,8 @@ pub fn enable() -> Result<()> {
     if crate::util::is_root() {
         return bail("desktop integration is per user; run it without sudo");
     }
-    let me = std::env::current_exe()?.display().to_string();
-    if me.contains(['"', '`', '$', '\\', '\n', ' ']) {
-        return bail("winbridge's path has characters unsafe for a desktop entry");
-    }
+    let me = std::env::current_exe()?.to_str().and_then(crate::launch::exec_quote)
+        .ok_or("winbridge's path has characters unsafe for a desktop entry")?;
     let body = format!(
         "[Desktop Entry]\nType=Application\nName=WinBridge\nComment=Run Windows programs\nExec={me} open %f\nIcon=application-x-ms-dos-executable\nMimeType={};\nNoDisplay=true\nTerminal=false\n",
         MIME_TYPES.join(";")

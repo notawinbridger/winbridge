@@ -5,6 +5,7 @@
 #include <QFileInfo>
 #include <QProcess>
 #include <QStandardPaths>
+#include <QStringDecoder>
 #include <QUrl>
 
 static QString findWinbridge()
@@ -28,6 +29,8 @@ void Backend::call(const QStringList &args, const QJSValue &callback, const QJSV
     }
     auto *proc = new QProcess(this);
     auto err = std::make_shared<QString>();
+    // Stateful: a UTF-8 sequence split across two stderr chunks must not turn into U+FFFD.
+    auto errDecoder = std::make_shared<QStringDecoder>(QStringDecoder::Utf8);
     ++m_busy;
     emit busyChanged();
     // QJSValue::call() swallows exceptions (e.g. JSON.parse on unexpected output); log them.
@@ -36,14 +39,14 @@ void Backend::call(const QStringList &args, const QJSValue &callback, const QJSV
         if (result.isError())
             qWarning().noquote() << "winbridge" << what << "callback failed:" << result.toString();
     };
-    connect(proc, &QProcess::readyReadStandardError, this, [proc, err, onOutput, check]() mutable {
-        const QString chunk = QString::fromUtf8(proc->readAllStandardError());
+    connect(proc, &QProcess::readyReadStandardError, this, [proc, err, errDecoder, onOutput, check]() mutable {
+        const QString chunk = errDecoder->decode(proc->readAllStandardError());
         err->append(chunk);
         if (onOutput.isCallable())
             check(onOutput.call({QJSValue(chunk)}));
     });
-    connect(proc, &QProcess::finished, this, [this, proc, err, callback, check](int code, QProcess::ExitStatus status) mutable {
-        err->append(QString::fromUtf8(proc->readAllStandardError()));
+    connect(proc, &QProcess::finished, this, [this, proc, err, errDecoder, callback, check](int code, QProcess::ExitStatus status) mutable {
+        err->append(errDecoder->decode(proc->readAllStandardError()));
         const QString out = QString::fromUtf8(proc->readAllStandardOutput());
         if (callback.isCallable())
             check(callback.call({QJSValue(status == QProcess::NormalExit ? code : -1), QJSValue(out), QJSValue(*err)}));
@@ -54,7 +57,8 @@ void Backend::call(const QStringList &args, const QJSValue &callback, const QJSV
     connect(proc, &QProcess::errorOccurred, this, [proc, err](QProcess::ProcessError e) {
         if (e == QProcess::FailedToStart) {
             err->append(proc->errorString());
-            emit proc->finished(127, QProcess::CrashExit);
+            // NormalExit so the callback sees 127 ("command not found"), not the -1 used for crashes.
+            emit proc->finished(127, QProcess::NormalExit);
         }
     });
     proc->setProcessChannelMode(QProcess::SeparateChannels);

@@ -67,6 +67,53 @@ printf '%s\n' "$tmp/m/bin/winbridge" "$tmp/m/bin/other" >"$tmp/m/manifest"
 check "manifest removes winbridge" "$([ -e "$tmp/m/bin/winbridge" ] && echo kept || echo removed)" removed
 check "manifest keeps other files" "$([ -e "$tmp/m/bin/other" ] && echo kept || echo removed)" kept
 
+# Installing again with another --prefix keeps the earlier files in the manifest (newest first).
+mkdir -p "$tmp/wbt/src/target/release"
+printf '#!/bin/sh\necho "winbridge 2"\n' >"$tmp/wbt/src/target/release/winbridge"
+chmod +x "$tmp/wbt/src/target/release/winbridge"
+(WB_NO_MAIN=1 . "$S" && ensure_rust() { :; } && as_user() { :; } && YES=1 && BUILD_USER=t &&
+    WB_TMP=$tmp/wbt && WB_VER=1 && MANIFEST=$tmp/mf/manifest &&
+    PREFIX=$tmp/p1 && install_winbridge && PREFIX=$tmp/p2 && install_winbridge) >/dev/null
+check "manifest keeps earlier prefix" "$(cat "$tmp/mf/manifest" 2>/dev/null)" "$tmp/p2/bin/winbridge
+$tmp/p2/bin/winbridge-exec
+$tmp/p1/bin/winbridge
+$tmp/p1/bin/winbridge-exec"
+
+# dkms_versions: both dkms status formats; other lines are ignored.
+mkdir -p "$tmp/bin"
+cat >"$tmp/bin/dkms" <<'EOF'
+#!/bin/sh
+echo "winbridge-binfmt/0.7.0, 6.9.1-arch1-1, x86_64: installed"
+echo "winbridge-binfmt/0.6.0: added"
+echo "winbridge-binfmt, 0.5.0, 6.1.0-18-amd64, x86_64: installed"
+echo "WARNING: /lib/modules/x/updates/dkms/foo.ko, is odd"
+EOF
+chmod +x "$tmp/bin/dkms"
+check "dkms versions" "$(PATH=$tmp/bin:$PATH; fn 'ID=x' dkms_versions | tr '\n' ' ')" "0.5.0 0.6.0 0.7.0 "
+
+# Secure Boot: signature enforcement blocks even when lockdown is "none".
+sb() { # $1 = sig_enforce, $2 = lockdown ("" = absent)
+    rm -rf "$tmp/sys"; mkdir -p "$tmp/sys/module/module/parameters" "$tmp/sys/kernel/security"
+    echo "$1" >"$tmp/sys/module/module/parameters/sig_enforce"
+    [ -z "$2" ] || echo "$2" >"$tmp/sys/kernel/security/lockdown"
+    (WB_NO_MAIN=1 . "$S" && SYSFS=$tmp/sys && secure_boot_blocks) && echo blocks || echo free
+}
+check "secure boot: sig_enforce, lockdown none" "$(sb Y '[none] integrity confidentiality')" blocks
+check "secure boot: lockdown integrity" "$(sb N 'none [integrity] confidentiality')" blocks
+check "secure boot: lockdown none" "$(sb N '[none] integrity confidentiality')" free
+check "secure boot: no lockdown file" "$(sb N '')" free
+
+# Package commands still run without a controlling terminal (/dev/tty exists but does not open).
+if setsid -w true </dev/null 2>/dev/null; then
+    check "run_pkg without a terminal" "$(setsid -w sh -c 'WB_NO_MAIN=1 . "$S" && run_pkg "echo ran"' 2>&1 </dev/null)" ran
+fi
+
+# Paths with spaces would break the modprobe.d options line.
+sh "$S" --prefix "/opt/a b" status >/dev/null 2>&1 && rc=0 || rc=$?
+check "prefix with a space refused" "$rc" 1
+(WB_NO_MAIN=1 . "$S" && INTERP="/opt/a b/winbridge-exec" && find_runners) >/dev/null 2>&1 && rc=0 || rc=$?
+check "interpreter with a space refused" "$rc" 1
+
 # fetch_sources clones a repository and takes the module version from its dkms.conf.
 mini=$tmp/mini
 mkdir -p "$mini/kmod"
@@ -79,6 +126,27 @@ got=$(WB_NO_MAIN=1 . "$S" && REPO_URL=file://$mini && REPO_REF=t1 && fetch_sourc
 check "fetch_sources: version and sources" "$got" "/usr/src/winbridge-binfmt-$(sed -n 's/^PACKAGE_VERSION="\(.*\)"$/\1/p' dkms.conf) 9.8.7"
 got=$( (WB_NO_MAIN=1 . "$S" && REPO_URL=file://$tmp/nothing && REPO_REF=t1 && fetch_sources) 2>&1 >/dev/null && echo rc=0 || echo "rc=$?")
 check "fetch_sources: bad repository fails" "$(echo "$got" | grep -c 'could not clone')$(echo "$got" | tail -n 1)" "1rc=1"
+# The temporary clone is removed when the installer is killed (Ctrl-C, SIGTERM), too.
+# Only meaningful under dash/busybox: bash runs the EXIT trap on signals anyway.
+for shell in dash "busybox sh"; do
+    command -v "${shell%% *}" >/dev/null 2>&1 || { echo "skip temporary clone removed on SIGTERM ($shell not installed)"; continue; }
+    rm -f "$tmp/wbtmp"
+    MINI=$mini OUT=$tmp/wbtmp $shell -c 'WB_NO_MAIN=1 . "$S" && REPO_URL=file://$MINI && REPO_REF=t1 &&
+        fetch_sources >/dev/null 2>&1 && echo "$WB_TMP" >"$OUT" && kill -TERM $$ && sleep 5' 2>/dev/null || true
+    check "temporary clone removed on SIGTERM ($shell)" "$(d=$(cat "$tmp/wbtmp" 2>/dev/null); [ -n "$d" ] && [ ! -e "$d" ] && echo removed || echo "kept $d")" removed
+done
+# Root installs the module from its own copy, and refuses a symlinked file in the clone.
+got=$(WB_NO_MAIN=1 . "$S" && REPO_URL=file://$mini && REPO_REF=t1 && fetch_sources >/dev/null 2>&1 &&
+    cmp -s "$WB_TMP/kmod/dkms.conf" dkms.conf && [ ! -L "$WB_TMP/kmod/dkms.conf" ] && echo copied)
+check "fetch_sources: module copied out of the clone" "$got" copied
+git -C "$mini" rm -q kmod/wb_pe.h && ln -s /etc/hostname "$mini/kmod/wb_pe.h" && git -C "$mini" add kmod/wb_pe.h &&
+    git -C "$mini" -c user.name=t -c user.email=t@t.invalid commit -qm link && git -C "$mini" tag t2
+got=$( (WB_NO_MAIN=1 . "$S" && REPO_URL=file://$mini && REPO_REF=t2 && fetch_sources) 2>&1 >/dev/null && echo rc=0 || echo "rc=$?")
+check "fetch_sources: symlinked module file refused" "$(echo "$got" | grep -c 'no regular file kmod/wb_pe.h')$(echo "$got" | tail -n 1)" "1rc=1"
+# A wine found on PATH that the module would refuse is left out of the options.
+got=$(WB_NO_MAIN=1 . "$S" && good_runner "/usr/bin/wine" && ! good_runner "bin/wine" && ! good_runner "/a b/wine" &&
+    ! good_runner "/a:b/wine" && echo ok)
+check "runner paths the module accepts" "$got" ok
 
 # Opt-in (slow, ~2 min): clone and build WinBridge from a git repo into a temp prefix.
 if [ -n "${WB_TEST_E2E:-}" ]; then

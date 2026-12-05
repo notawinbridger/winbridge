@@ -35,6 +35,7 @@
 # to the kernel command line (GRUB: press e on the entry), then uninstall.
 
 set -eu
+umask 022  # installed files must stay readable even under a strict root umask
 
 NAME=winbridge-binfmt
 MOD=winbridge_binfmt
@@ -48,6 +49,7 @@ REPO_REF=main
 PREFIX=/usr/local
 RUST_MIN=1.89
 MANIFEST=/var/lib/winbridge-installer/installed-files
+SYSFS=/sys  # tests point this elsewhere
 # Must equal the "wine" default in winbridge_binfmt.c (checked by test/installer_test.sh).
 DEFAULT_WINE=/usr/bin/wine:/usr/local/bin/wine:/opt/wine-stable/bin/wine:/opt/wine-staging/bin/wine:/opt/wine-devel/bin/wine
 KVER=$(uname -r)
@@ -62,7 +64,7 @@ say() { printf '%s\n' "$*"; }
 die() { printf 'error: %s\n' "$*" >&2; exit 1; }
 have() { command -v "$1" >/dev/null 2>&1; }
 # How to call this script again (it may have been piped into sh).
-self() { case ${0##*/} in sh | dash | bash) echo "install.sh" ;; *) echo "$0" ;; esac; }
+self() { case ${0##*/} in sh | ash | dash | bash) echo "install.sh" ;; *) echo "$0" ;; esac; }
 
 # Works when stdin is a pipe (curl ... | sh), too.
 ask() {
@@ -151,7 +153,9 @@ rust_cmd() {
 # Run a package command we asked about. stdin from the terminal: when this
 # script is piped into sh, stdin is the script itself.
 run_pkg() {
-    if [ -r /dev/tty ]; then $1 </dev/tty; else $1 </dev/null; fi
+    # /dev/tty can exist without a controlling terminal (sudo/containers without
+    # a tty): only use it if it really opens.
+    if (exec </dev/tty) 2>/dev/null; then $1 </dev/tty; else $1 </dev/null; fi
 }
 
 # 0 if version $1 (e.g. "1.91.0") >= $2 (e.g. "1.89").
@@ -163,32 +167,74 @@ need_root() { [ "$(id -u)" = 0 ] || die "run as root: sudo sh $(self) $*"; }
 
 ours() { [ -f "$1" ] && grep -q "$MOD" "$1"; }
 
+# dkms 3 prints "name/version, kernel, arch: state", old dkms "name, version, ...".
 dkms_versions() {
     have dkms || return 0
-    dkms status -m "$NAME" 2>/dev/null | sed -n 's|^[^/]*/\([^,:]*\)[,:].*|\1|p' | sort -u
+    dkms status -m "$NAME" 2>/dev/null | sed -n "s|^$NAME[/,] *\([^,:]*\)[,:].*|\1|p" | sort -u
 }
 
+# Remove every dkms version and source tree of the module except $1 (all if empty):
+# two installed versions would both be rebuilt and fight over the same module name.
+# A version's sources go only once dkms has let go of it: dkms refuses to touch a
+# version whose sources are missing ("broken"), so deleting them first strands it.
+remove_dkms_module() {
+    for v in $(dkms_versions); do
+        [ "$v" = "${1:-}" ] && continue
+        if dkms remove -m "$NAME" -v "$v" --all; then
+            rm -rf "/usr/src/$NAME-$v"
+        else
+            say "warning: dkms remove $NAME/$v failed; kept /usr/src/$NAME-$v"
+        fi
+    done
+    known=$(dkms_versions)
+    for d in /usr/src/"$NAME"-*; do
+        [ -d "$d" ] || continue
+        v=${d#/usr/src/"$NAME"-}
+        [ "$v" = "${1:-}" ] && continue
+        printf '%s\n' "$known" | grep -qx "$v" || rm -rf "$d"
+    done
+}
+
+# Remove modules built without dkms (build_plain), for every kernel.
+remove_plain_builds() {
+    for f in /lib/modules/*/updates/$MOD.ko; do
+        [ -e "$f" ] || continue
+        rm -f "$f"
+        k=${f%/updates/*}; depmod -a "${k##*/}" || say "warning: depmod -a ${k##*/} failed"
+    done
+}
+
+# Signature enforcement (module.sig_enforce=1) blocks unsigned modules even
+# without lockdown, so check it first.
 secure_boot_blocks() {
-    grep -q '\[none\]' /sys/kernel/security/lockdown 2>/dev/null && return 1
-    [ -r /sys/kernel/security/lockdown ] && return 0
-    [ "$(cat /sys/module/module/parameters/sig_enforce 2>/dev/null)" = Y ]
+    [ "$(cat "$SYSFS/module/module/parameters/sig_enforce" 2>/dev/null)" = Y ] && return 0
+    [ -r "$SYSFS/kernel/security/lockdown" ] && ! grep -q '\[none\]' "$SYSFS/kernel/security/lockdown"
+}
+
+# A runner path becomes one word of the "options" line in /etc/modprobe.d, and the
+# module refuses relative paths and ':' inside a list entry (-EINVAL, so modprobe fails).
+good_runner() {
+    case $1 in /*) ;; *) return 1 ;; esac
+    case $1 in *[[:space:]:]*) return 1 ;; esac
 }
 
 # Decide the module options. Neither WinBridge nor Wine is required to install:
 # the module passes programs on (-ENOEXEC) until one of them exists.
 find_runners() {
     if [ -n "$INTERP" ]; then
-        case $INTERP in /*) ;; *) die "--interpreter must be an absolute path" ;; esac
+        good_runner "$INTERP" || die "--interpreter must be an absolute path without spaces or ':'"
     elif [ -x "$PREFIX/bin/winbridge-exec" ]; then
         INTERP=$PREFIX/bin/winbridge-exec
-    elif have winbridge-exec; then
+    elif have winbridge-exec && good_runner "$(command -v winbridge-exec)"; then
         INTERP=$(command -v winbridge-exec)
     else
         INTERP=$DEFAULT_INTERP
     fi
     if have wine; then
         w=$(command -v wine)
-        case ":$DEFAULT_WINE:" in *":$w:"*) ;; *) WINE_LIST="$w:$DEFAULT_WINE" ;; esac
+        if good_runner "$w"; then
+            case ":$DEFAULT_WINE:" in *":$w:"*) ;; *) WINE_LIST="$w:$DEFAULT_WINE" ;; esac
+        fi
     fi
     if [ -x "$INTERP" ]; then
         say "Windows programs will start with WinBridge ($INTERP)."
@@ -256,23 +302,43 @@ ensure_build_tools() {
     run_pkg "$cmd"
 }
 
+# EXIT trap: the user removes their clone first, so root never walks a tree the
+# user can still change (busybox rm follows a directory swapped for a symlink).
+cleanup() {
+    [ -n "$WB_TMP" ] || return 0
+    [ "$BUILD_USER" = root ] || as_user 'rm -rf "$WB_TMP/src"' 2>/dev/null || true
+    rm -rf "$WB_TMP"
+}
+
 # Clone the repository once, as the building user, into a temporary directory
 # that is removed on exit. Sets SRC and WB_VER from the clone.
 fetch_sources() {
     build_user
     ensure_build_tools
     WB_TMP=$(mktemp -d)
-    trap 'rm -rf "$WB_TMP"' EXIT
-    [ "$BUILD_USER" = root ] || chown "$BUILD_USER" "$WB_TMP"
+    trap cleanup EXIT
+    # dash and busybox sh skip the EXIT trap when a signal kills them; exit instead.
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    trap 'exit 129' HUP
+    # WB_TMP stays root's (root builds in WB_TMP/kbuild); the user owns only src.
+    chmod 711 "$WB_TMP"
+    mkdir "$WB_TMP/src"
+    [ "$BUILD_USER" = root ] || chown "$BUILD_USER" "$WB_TMP/src"
     WB_REPO=$REPO_URL WB_REF=$REPO_REF
     export WB_TMP WB_REPO WB_REF
     say "Fetching $REPO_URL ($REPO_REF)..."
     as_user 'git clone --quiet --depth 1 --branch "$WB_REF" -- "$WB_REPO" "$WB_TMP/src"' ||
         die "could not clone $REPO_URL ($REPO_REF)"
+    # Root builds and installs the module from its own copy, taken now: the clone
+    # belongs to the user, and dkms runs dkms.conf as root. No symlinks.
+    mkdir "$WB_TMP/kmod"
     for f in winbridge_binfmt.c wb_pe.h Makefile dkms.conf; do
-        [ -f "$WB_TMP/src/kmod/$f" ] || die "$REPO_URL ($REPO_REF) has no kmod/$f"
+        p=$WB_TMP/src/kmod/$f
+        [ -f "$p" ] && [ ! -L "$p" ] || die "$REPO_URL ($REPO_REF) has no regular file kmod/$f"
+        cp "$p" "$WB_TMP/kmod/$f"
     done
-    modver=$(sed -n 's/^PACKAGE_VERSION="\(.*\)"$/\1/p' "$WB_TMP/src/kmod/dkms.conf")
+    modver=$(sed -n 's/^PACKAGE_VERSION="\(.*\)"$/\1/p' "$WB_TMP/kmod/dkms.conf")
     case $modver in '' | */* | .*) die "bad PACKAGE_VERSION in kmod/dkms.conf" ;; esac
     SRC=/usr/src/$NAME-$modver
     WB_VER=$(sed -n 's/^version = "\(.*\)"$/\1/p' "$WB_TMP/src/Cargo.toml" | head -n 1)
@@ -315,10 +381,15 @@ install_winbridge() {
     ask "Continue?" || die "cancelled (use --no-winbridge to install only the module)"
     as_user "$USER_PATH"'cd "$WB_TMP/src" && cargo build --release --locked -p winbridge' ||
         die "building WinBridge failed (see above)"
+    built=$WB_TMP/src/target/release/winbridge
+    [ -f "$built" ] && [ ! -L "$built" ] || die "the build left no regular file at $built"
     mkdir -p "$PREFIX/bin" "${MANIFEST%/*}"
-    install -m 755 "$WB_TMP/src/target/release/winbridge" "$bin"
+    install -m 755 "$built" "$bin"
     ln -sf winbridge "$PREFIX/bin/winbridge-exec"
-    printf '%s\n' "$bin" "$PREFIX/bin/winbridge-exec" >"$MANIFEST"
+    # Keep entries from an earlier --prefix so uninstall still finds them; newest first.
+    { printf '%s\n' "$bin" "$PREFIX/bin/winbridge-exec"; cat "$MANIFEST" 2>/dev/null || true; } |
+        awk '!seen[$0]++' >"$MANIFEST.new"
+    mv "$MANIFEST.new" "$MANIFEST"
     say "installed $bin ($("$bin" --version 2>/dev/null || echo '?'))"
 }
 
@@ -370,15 +441,8 @@ do_uninstall() {
     if [ -d /sys/module/$MOD ]; then
         modprobe -r "$MOD" || die "could not unload $MOD (in use?). Nothing removed"
     fi
-    for v in $(dkms_versions); do
-        dkms remove -m "$NAME" -v "$v" --all || say "warning: dkms remove $NAME/$v failed"
-    done
-    rm -rf "/usr/src/$NAME-"*
-    for f in /lib/modules/*/updates/$MOD.ko; do
-        [ -e "$f" ] || continue
-        rm -f "$f"
-        k=${f%/updates/*}; depmod -a "${k##*/}"
-    done
+    remove_dkms_module
+    remove_plain_builds
     for f in "$LOAD_CONF" "$OPT_CONF"; do ours "$f" && rm -f "$f"; done
     uninstall_winbridge
     say "removed. ./program.exe now goes to binfmt_misc (if a rule is registered) or fails as before."
@@ -387,12 +451,15 @@ do_uninstall() {
 build_plain() {
     tmp=$WB_TMP/kbuild  # removed with WB_TMP on exit
     mkdir -p "$tmp"
-    cp "$SRC"/* "$tmp"/
+    cp "$WB_TMP/kmod"/* "$tmp"/
     llvm=
     grep -q '^CONFIG_CC_IS_CLANG=y' "$(moddir "$KVER")/build/.config" 2>/dev/null && llvm=LLVM=1
     make -C "$tmp" KDIR="$(moddir "$KVER")/build" $llvm
+}
+
+install_plain() {
     mkdir -p "$(moddir "$KVER")/updates"
-    install -m 644 "$tmp/$MOD.ko" "$(moddir "$KVER")/updates/$MOD.ko"
+    install -m 644 "$WB_TMP/kbuild/$MOD.ko" "$(moddir "$KVER")/updates/$MOD.ko"
     depmod -a "$KVER"
 }
 
@@ -403,19 +470,21 @@ do_install() {
     find_runners
     [ "$USE_DKMS" = 1 ] && ! have dkms && USE_DKMS=0
     if secure_boot_blocks; then
-        [ "$USE_DKMS" = 1 ] || die "Secure Boot/lockdown only allows signed modules. Install dkms
+        [ "$USE_DKMS" = 1 ] || die "Secure Boot/lockdown/module.sig_enforce only allows signed modules. Install dkms
        (it signs modules with its own key), then run this again"
-        say "warning: Secure Boot/lockdown is on. dkms signs the module with /var/lib/dkms/mok.pub;"
+        say "warning: only signed modules load (Secure Boot/lockdown/sig_enforce). dkms signs the module with /var/lib/dkms/mok.pub;"
         say "         enrol it once with 'mokutil --import /var/lib/dkms/mok.pub' and reboot, or loading fails."
     fi
     ensure_headers
 
     say "Plan:"
-    say "  write module sources to $SRC"
     if [ "$USE_DKMS" = 1 ]; then
-        say "  dkms add + install for every kernel with headers (rebuilt automatically on kernel updates)"
+        say "  write module sources to $SRC, dkms add + build for $KVER"
+        say "  then remove earlier versions of the module, and dkms install for every kernel"
+        say "  with headers (rebuilt automatically on kernel updates)"
     else
-        say "  build for $KVER only and install to $(moddir "$KVER")/updates/ (re-run after kernel updates)"
+        say "  build for $KVER only, then remove earlier versions of the module and install"
+        say "  to $(moddir "$KVER")/updates/ (re-run after kernel updates)"
     fi
     opts=$(module_options)
     [ -z "$opts" ] || say "  write $OPT_CONF:$opts"
@@ -423,17 +492,24 @@ do_install() {
     say "  load the module now. An unsigned out-of-tree module taints the kernel; that is expected."
     ask "Continue?" || exit 1
 
-    if dkms_versions | grep -qx "$modver"; then
-        dkms remove -m "$NAME" -v "$modver" --all || say "warning: dkms remove $NAME/$modver failed; trying to add anyway"
-    fi
-    rm -rf "$SRC"
-    mkdir -p "$SRC"
-    for f in winbridge_binfmt.c wb_pe.h Makefile dkms.conf; do
-        install -m 644 "$WB_TMP/src/kmod/$f" "$SRC/$f"
-    done
-
+    # Build the new version before removing the old ones, so a kernel that cannot
+    # build it keeps its working module.
     if [ "$USE_DKMS" = 1 ]; then
+        # The same version number may hold newer sources (installed from a branch).
+        if dkms_versions | grep -qx "$modver"; then
+            dkms remove -m "$NAME" -v "$modver" --all || die "dkms remove $NAME/$modver failed; see 'dkms status'"
+        fi
+        rm -rf "$SRC"
+        mkdir -p "$SRC"
+        for f in winbridge_binfmt.c wb_pe.h Makefile dkms.conf; do
+            install -m 644 "$WB_TMP/kmod/$f" "$SRC/$f"
+        done
         dkms add -m "$NAME" -v "$modver"
+        dkms build -m "$NAME" -v "$modver" -k "$KVER" ||
+            die "building the module for $KVER failed (see above); earlier versions were left installed"
+        remove_dkms_module "$modver"
+        # A plain build left from --no-dkms would compete with the dkms one in updates/.
+        remove_plain_builds
         done_k=
         for d in /lib/modules/*/ /usr/lib/modules/*/; do
             k=$(basename "$d")
@@ -448,6 +524,8 @@ do_install() {
         done
     else
         build_plain
+        remove_dkms_module
+        install_plain
     fi
 
     if [ -n "$opts" ]; then
@@ -459,7 +537,9 @@ do_install() {
     mkdir -p "${LOAD_CONF%/*}"
     printf '# WinBridge: recognise Windows programs at exec time (remove to stop loading at boot)\n%s\n' "$MOD" >"$LOAD_CONF"
 
-    [ -d /sys/module/$MOD ] && modprobe -r "$MOD"
+    if [ -d /sys/module/$MOD ] && ! modprobe -r "$MOD"; then
+        die "installed, but the old $MOD is still loaded (in use?); reboot to load the new one"
+    fi
     modprobe "$MOD"
     [ -d /sys/module/$MOD ] || die "modprobe returned, but $MOD is not loaded"
     say "installed: $MOD loaded. Try: chmod +x program.exe && ./program.exe"
@@ -481,7 +561,9 @@ main() {
                     --interpreter) INTERP=$2 ;;
                     --repo) REPO_URL=$2 ;;
                     --ref) REPO_REF=$2 ;;
-                    --prefix) case $2 in /*) PREFIX=${2%/} ;; *) die "--prefix must be absolute" ;; esac ;;
+                    --prefix)
+                        case $2 in /*) PREFIX=${2%/} ;; *) die "--prefix must be absolute" ;; esac
+                        case $2 in *[[:space:]]*) die "--prefix must not contain spaces" ;; esac ;;
                 esac
                 shift ;;
             -h | --help)

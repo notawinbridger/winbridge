@@ -451,23 +451,34 @@ pub fn apply(what: &str, plan: &[Step], f: &Facts, undo: &str) -> Result<()> {
     for s in plan {
         eprintln!("{s}");
         if let Err(e) = exec_step(s, f) {
-            let mut msg = format!("{e}\nstopped. ");
-            if done.is_empty() {
-                msg.push_str("Nothing was changed.");
-            } else {
-                msg.push_str("Steps already done:\n");
-                for d in &done {
-                    msg.push_str(&format!("  {d}\n"));
-                }
-                msg.push_str(&format!("Undo with: {undo}"));
-            }
-            return bail(msg);
+            return bail(failure_message(&e.to_string(), s, &done, undo));
         }
         if !matches!(s, Step::Check { .. } | Step::Note { .. }) {
             done.push(s.to_string());
         }
     }
     Ok(())
+}
+
+/// What `apply` reports when `failed` stops the plan. A failed command or write may already
+/// have changed something (`dkms install` half done, a source file written), so "nothing was
+/// changed" is only claimed when a check failed before any change.
+fn failure_message(err: &str, failed: &Step, done: &[String], undo: &str) -> String {
+    let mut msg = format!("{err}\nstopped. ");
+    let partial = !matches!(failed, Step::Check { .. } | Step::Note { .. });
+    if done.is_empty() && !partial {
+        msg.push_str("Nothing was changed.");
+    } else {
+        msg.push_str("Steps already done:\n");
+        for d in done {
+            msg.push_str(&format!("  {d}\n"));
+        }
+        if partial {
+            msg.push_str(&format!("  {failed} (failed; may be partly done)\n"));
+        }
+        msg.push_str(&format!("Undo with: {undo}"));
+    }
+    msg
 }
 
 // ---------------------------------------------------------------- status
@@ -763,6 +774,16 @@ mod tests {
         assert_eq!(doctor_check(&f).0, "warn");
         f.dkms.push(entry("6.18.66-1-lts", "installed"));
         assert_eq!(doctor_check(&f).0, "info");
+    }
+
+    #[test]
+    fn failure_message_never_claims_nothing_changed_after_a_failed_command() {
+        let gate = Step::Check { gate: Gate::DkmsInstalled };
+        assert!(failure_message("e", &gate, &[], "undo").ends_with("Nothing was changed."));
+        let add = run(&["dkms", "add", "-m", PACKAGE, "-v", VERSION]);
+        let m = failure_message("e", &add, &[], "sudo winbridge kmod remove --apply");
+        assert!(!m.contains("Nothing was changed"), "{m}");
+        assert!(m.contains("dkms add") && m.contains("may be partly done") && m.contains("Undo with"));
     }
 
     #[test]

@@ -76,6 +76,21 @@ Item {
         }
     }
     Component {
+        id: inspectComp
+        InspectPage {
+            width: 620
+            height: 480
+        }
+    }
+    Component {
+        id: appListComp
+        ListView {
+            width: 620
+            height: 100
+            delegate: AppDelegate {}
+        }
+    }
+    Component {
         id: buttonComp
         Button {
             text: "x"
@@ -339,6 +354,119 @@ Item {
             const page = createTemporaryObject(logsComp, root)
             compare(page.outcome({ stopped: false, error: "wine not found", exit_code: null, signal: null }), "error: wine not found")
             compare(page.outcome({ stopped: false, error: null, exit_code: null, signal: null }), "?")
+        }
+
+        function dialogApp(settings) {
+            return { id: "game-1", name: "Game", prefix: "/p/game",
+                     settings: Object.assign({ runtime: null, sandbox: null, isolation: null, network: null,
+                                               env: {}, dll_overrides: {}, args: [] }, settings) }
+        }
+        function acceptArgs(dlg) {
+            const spy = createTemporaryObject(spyComp, root, { target: dlg, signalName: "applyRequested" })
+            dlg.accept()
+            compare(spy.count, 1)
+            return spy.signalArguments[0][0]
+        }
+
+        // OK without touching the arguments must not re-split an argument that contains a space.
+        function test_dialog_keeps_untouched_args() {
+            const dlg = createTemporaryObject(dialogComp, root, { app: dialogApp({ args: ["C:\\Program Files\\x.ini", "-y"] }) })
+            dlg.open()
+            tryCompare(dlg, "opened", true)
+            const args = acceptArgs(dlg)
+            verify(args.indexOf("--clear-args") < 0, args)
+            verify(!args.some(a => a.startsWith("--arg")), args)
+        }
+
+        // A runtime missing from the list (removed, or the list not loaded yet) is shown and not reset to auto.
+        function test_dialog_keeps_unlisted_runtime() {
+            const dlg = createTemporaryObject(dialogComp, root, { runtimeIds: ["wine-system"], app: dialogApp({ runtime: "ge-proton-9" }) })
+            dlg.open()
+            tryCompare(dlg, "opened", true)
+            compare(findChild(dlg.contentItem, "runtimeBox").currentText, "ge-proton-9")
+            const args = acceptArgs(dlg)
+            verify(args.indexOf("auto") < 0, "runtime silently reset: " + args)
+        }
+
+        // The apps page polls every 4 s; a new list must not reset choices made in the open dialog.
+        function test_dialog_choices_survive_list_refresh() {
+            const others = [{ id: "other-1", name: "Other", prefix: "/p/other" }]
+            const dlg = createTemporaryObject(dialogComp, root, { runtimeIds: ["wine-system", "wine-11"], apps: others, app: dialogApp({}) })
+            dlg.open()
+            tryCompare(dlg, "opened", true)
+            findChild(dlg.contentItem, "runtimeBox").currentIndex = 2
+            findChild(dlg.contentItem, "shareBox").currentIndex = 1
+            dlg.apps = others.concat([{ id: "new-1", name: "New", prefix: "/p/new" }])
+            dlg.runtimeIds = ["wine-system", "wine-11", "wine-12"]
+            const args = acceptArgs(dlg)
+            const at = args.indexOf("--runtime")
+            compare(args[at + 1], "wine-11")
+            const share = args.indexOf("--share-prefix-with")
+            verify(share >= 0, args)
+            compare(args[share + 1], "other-1")
+        }
+
+        // Views do not clip by default: scrolled rows would be drawn over the controls around them.
+        function test_list_views_clip() {
+            const unclipped = []
+            const walk = (item, where) => {
+                if (/^QQuickListView/.test(item.toString()) && !item.clip)
+                    unclipped.push(where)
+                for (const c of item.children)
+                    walk(c, where)
+            }
+            for (const [comp, where] of [[appsComp, "apps"], [profilesComp, "profiles"], [logsComp, "logs"],
+                                         [runtimesComp, "runtimes"], [inspectComp, "inspect"]])
+                walk(createTemporaryObject(comp, root), where)
+            waitIdle()
+            compare(unclipped.join(", "), "")
+        }
+
+        function test_settings_page_shows_unlisted_default_runtime() {
+            const page = createTemporaryObject(settingsComp, root)
+            tryVerify(() => page.config !== null, 10000)
+            waitIdle()
+            page.config = Object.assign({}, page.config, { default_runtime: "ge-proton-9" })
+            compare(findChild(page, "runtimeBox").currentText, "ge-proton-9")
+        }
+
+        // A long name or id must not push the row's buttons out of a minimum-size window.
+        function test_app_row_buttons_fit() {
+            const long = "a-very-long-application-name-for-testing-x-8c49d1b1"
+            const view = createTemporaryObject(appListComp, root, {
+                model: [{ id: long, name: long, arch: "x86-64", kind: "application", exe: "/x/" + long + ".exe",
+                          running: false, settings: { isolation: null }, shared_with: [] }]
+            })
+            tryVerify(() => view.itemAtIndex(0) !== null)
+            const row = view.itemAtIndex(0).contentItem
+            const last = row.children[row.children.length - 1]
+            const right = last.mapToItem(view, last.width, 0).x
+            verify(right <= view.width, "Remove button ends at " + right + " of " + view.width)
+        }
+
+        // A slow CLI must not make the 4 s poll start more and more processes.
+        function test_apps_page_poll_does_not_pile_up() {
+            const page = createTemporaryObject(appsComp, root)
+            verify(Backend.busy > 0)
+            const busy = Backend.busy
+            findChild(page, "pollTimer").triggered()
+            compare(Backend.busy, busy)
+            waitIdle()
+            compare(page.pending, 0)
+            findChild(page, "pollTimer").triggered()
+            compare(Backend.busy, 2)
+        }
+
+        // Leaving the WINEDEBUG field without editing it must not rewrite the configuration.
+        function test_settings_page_no_write_when_unchanged() {
+            const page = createTemporaryObject(settingsComp, root)
+            tryVerify(() => page.config !== null, 10000)
+            waitIdle()
+            const field = findChild(page, "wineDebugField")
+            field.forceActiveFocus()
+            findChild(page, "runtimeBox").forceActiveFocus()
+            compare(Backend.busy, 0)
+            compare(page.message, "")
         }
 
         function test_sidebar_keyboard_navigation() {

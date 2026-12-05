@@ -52,7 +52,14 @@ Page {
         ComboBox {
             objectName: "runtimeBox"
             Accessible.name: qsTr("Default runtime")
-            readonly property var choices: ["auto"].concat(page.runtimeIds)
+            // The configured default is shown even when it is missing from the list (removed, not loaded yet).
+            readonly property var choices: {
+                const c = ["auto"].concat(page.runtimeIds)
+                const d = page.config ? page.config.default_runtime : null
+                if (d && c.indexOf(d) < 0)
+                    c.push(d)
+                return c
+            }
             model: choices
             currentIndex: page.config ? Math.max(0, choices.indexOf(page.config.default_runtime || "auto")) : 0
             onActivated: page.set(["--runtime", currentText])
@@ -97,10 +104,12 @@ Page {
 
         Label { text: qsTr("WINEDEBUG") }
         TextField {
+            objectName: "wineDebugField"
             Accessible.name: qsTr("WINEDEBUG")
             text: page.config ? page.config.wine_debug : ""
             placeholderText: "-all"
-            onEditingFinished: page.set(["--wine-debug=" + text])
+            // editingFinished also fires on every focus change; only real edits are saved.
+            onEditingFinished: if (page.config && text !== page.config.wine_debug) page.set(["--wine-debug=" + text])
         }
 
         Label {
