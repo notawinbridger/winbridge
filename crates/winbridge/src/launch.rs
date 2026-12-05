@@ -955,10 +955,11 @@ mod tests {
         // The lock alone refuses a second sandboxed run, even before any run record exists.
         let held = lock_prefix(&b, true).unwrap();
         assert!(held.is_some() && lock_prefix(&b, false).unwrap().is_none() && lock_prefix(&b, true).unwrap().is_none());
-        drop(held);
+        // Unlock, not drop: a child spawned by a parallel test may still hold a copy of the fd.
+        held.unwrap().unlock().unwrap();
         let shared = lock_prefix(&b, false).unwrap();
         assert!(lock_prefix(&b, false).unwrap().is_some() && lock_prefix(&b, true).unwrap().is_none());
-        drop(shared);
+        shared.unwrap().unlock().unwrap();
         let first = RunFile::create(&p, "a", live(false)).unwrap();
         let unconfined_pair = prefix_conflict(&p, &b, false).unwrap();
         let sandboxed_second = prefix_conflict(&p, &b, true).unwrap();

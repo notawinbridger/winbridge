@@ -1,76 +1,16 @@
 # Changelog
 
-## 0.7.0 (unreleased)
-
-### Added
-- Optional kernel module `winbridge_binfmt` (`kmod/`, DKMS package `winbridge-binfmt` 0.7.0).
-  It recognises PE executables, DLLs and `.msi` packages at execve, and runs
-  `winbridge-exec <program> <args>`. The binfmt_misc rule stays registered as the fallback.
-- `winbridge kmod status [--json]`: whether the module is loaded, its `interpreter` parameter,
-  DKMS state per kernel (parsed from `dkms status`), headers per kernel, the autoload file, taint
-  flags (O/E explained), lockdown, `sig_enforce`, Secure Boot, and the fallback rule.
-- `winbridge kmod install|remove [--apply]`: dry run by default (prints every command and file).
-  `install --apply` needs root, a verified backup of the running kernel, lockdown `[none]` and
-  `sig_enforce` off. It then writes the sources to `/usr/src/winbridge-binfmt-0.7.0/`, runs
-  `dkms add` and `dkms install` for each kernel with headers, writes
-  `/etc/modules-load.d/winbridge.conf` and runs `modprobe`. It stops at the first failure and
-  prints the undo command. `remove --apply` can be run again safely.
-- `install.sh`: one POSIX shell installer for any distribution (install/uninstall/status). It
-  clones the repository as the invoking user and builds WinBridge and the kernel module from
-  that clone. It uses DKMS when present, or else a one-off build for the running kernel. It
-  offers the headers package command for Arch, Debian/Ubuntu, Linux Mint, Fedora, RHEL-likes,
-  openSUSE, Alpine and Void. Checked by `make -C kmod test`. Wine is optional; it offers to
-  install it when neither WinBridge nor Wine is present.
-- The module falls back to plain Wine when WinBridge is not installed (parameter `wine`, a search
-  list): `wine <program>`, `wine msiexec /i <package.msi>`; DLLs are declined there. With no
-  runner at all it returns `ENOEXEC` without touching the exec.
-- `doctor`: a "kernel module" check (info; warns if the module is loaded but an installed kernel with
-  headers has no DKMS build).
-- RECOVERY.md section 5: unload and remove the module with or without WinBridge, and boot with
-  `module_blacklist=winbridge_binfmt`.
+## 0.7.1
 
 ### Changed
-- `winbridge-exec` with a DLL, DOS program, driver/EFI image or non-Windows file prints a clear
-  message and exits with 126 ("cannot execute") instead of 1. The DLL message points to
-  `winbridge inspect`.
-- `winbridge-exec` with a `.msi` package (reachable through the kernel module) now uses the
-  installer path (`winbridge install`): the installed program is registered and gets a menu entry.
-  Before, the package was registered as an application.
-- Version numbers in `Cargo.toml` follow the release (0.7.0; they were still 0.1.0).
-- `install.sh` installs WinBridge itself from its git repository (built as the sudo/doas
-  user, never root; `--no-winbridge`, `--repo`, `--ref`, `--prefix`, `--reinstall`); files listed in
-  `/var/lib/winbridge-installer/installed-files` and removed by `uninstall`. Linux Mint and LMDE are
-  supported distributions. Package commands run non-interactively after one confirmation, with the
-  terminal as input. Rust is offered from the distribution where it is new enough; on
-  Debian/Ubuntu/Mint the installer shows the rustup command instead of running it.
-- Kernel module: falls back to plain Wine when WinBridge is absent (see Added); `KDIR` defaults to
-  `/lib/modules/<release>/build`; `LLVM=1` is added for clang-built kernels.
-- bubblewrap isolation passes only an allowlist of host environment variables (locale, display,
-  audio, Wine/Proton/DXVK, GPU drivers) plus per-app settings.
-- GUI: System page shows the kernel module state; Logs page uses a short date and refreshes when
-  opened; global settings revert when the CLI refuses a change.
+- `install.sh` replaces `kmod/winbridge-kmod-installer.sh`: one POSIX shell installer for any
+  distribution (install/uninstall/status). It clones the repository as the invoking user and builds
+  WinBridge and the kernel module from that clone, so only `install.sh` needs to be shared. It uses
+  DKMS when present, or else a one-off build for the running kernel. Checked by `make -C kmod test`.
+- DKMS package `winbridge-binfmt` 0.7.1; its sources go to `/usr/src/winbridge-binfmt-0.7.1/`. An
+  `install.sh` upgrade from 0.7.0 builds 0.7.1 first and then removes 0.7.0.
 
 ### Fixed
-- Kernel module: a runner that exists but cannot be executed (no exec bit, `noexec` mount) made every
-  PE exec fail with `EACCES`; runners are now opened before the exec is changed and skipped if they
-  fail, and builds on kernels before 6.14 use `allow_write_access`.
-- Ctrl-C/SIGTERM during the second program of one command (`redist install app vcrun-x64 vcrun-x86`)
-  killed WinBridge instead of the program; one signal thread now serves every run.
-- `winbridge stop` and SIGTERM did nothing while WinBridge waited on `wineserver -w` (unconfined runs).
-- `--no-wait` still waited for every process in the prefix.
-- Two runs started in the same second overwrote the first run's log.
-- bubblewrap: an X11 cookie in `$XDG_RUNTIME_DIR` was hidden by the tmpfs, so X11 login failed.
-- bubblewrap: the whole host environment (tokens, API keys) reached the confined program.
-- Signed profile import wrote through a predictable `/tmp` directory (symlink attack by another local
-  user); it now uses the user's cache directory.
-- Profile import silently dropped profiles whose names map to the same file name.
-- A hostile GE-Proton release tag from the GitHub API could place files outside WinBridge's
-  directories.
-- `inspect` hung on a FIFO named like a DLL; only regular files count as DLLs.
-- GUI: names starting with `-` could not be saved; the settings dialog did not fit the minimum window;
-  the page list was unreachable with Tab; callback errors were silent; failures reported only on stdout
-  showed no message; the Applications list was rebuilt every 4 s; runtime actions could run twice;
-  the Logs outcome column was pushed off-screen; 17 controls had no accessible name.
 - `restore --apply` copied files that `SHA256SUMS` did not list (an empty `SHA256SUMS` verified "0
   files" and passed); it now refuses them, and refuses backup directories not owned by root or
   writable by group/others.
@@ -122,6 +62,78 @@
   `PATH` that the module would refuse are left out of its options.
 - GUI: `tst_gui` refuses to run without a throwaway `WINBRIDGE_HOME`; `tests/run.sh` prints its usage
   when the CLI was not built.
+
+## 0.7.0
+
+### Added
+- Optional kernel module `winbridge_binfmt` (`kmod/`, DKMS package `winbridge-binfmt` 0.7.0).
+  It recognises PE executables, DLLs and `.msi` packages at execve, and runs
+  `winbridge-exec <program> <args>`. The binfmt_misc rule stays registered as the fallback.
+- `winbridge kmod status [--json]`: whether the module is loaded, its `interpreter` parameter,
+  DKMS state per kernel (parsed from `dkms status`), headers per kernel, the autoload file, taint
+  flags (O/E explained), lockdown, `sig_enforce`, Secure Boot, and the fallback rule.
+- `winbridge kmod install|remove [--apply]`: dry run by default (prints every command and file).
+  `install --apply` needs root, a verified backup of the running kernel, lockdown `[none]` and
+  `sig_enforce` off. It then writes the sources to `/usr/src/winbridge-binfmt-0.7.0/`, runs
+  `dkms add` and `dkms install` for each kernel with headers, writes
+  `/etc/modules-load.d/winbridge.conf` and runs `modprobe`. It stops at the first failure and
+  prints the undo command. `remove --apply` can be run again safely.
+- `kmod/winbridge-kmod-installer.sh`: a self-contained POSIX shell installer for any distribution
+  (install/uninstall/status), with the module sources embedded. It uses DKMS when present, or
+  else a one-off build for the running kernel. It offers the headers package command for
+  Arch, Debian/Ubuntu, Fedora, RHEL-likes, openSUSE, Alpine and Void. It is generated by
+  `make -C kmod installer` and checked by `make -C kmod test`. Neither WinBridge nor Wine is
+  required to install; it offers to install Wine when both are missing.
+- The module falls back to plain Wine when WinBridge is not installed (parameter `wine`, a search
+  list): `wine <program>`, `wine msiexec /i <package.msi>`; DLLs are declined there. With no
+  runner at all it returns `ENOEXEC` without touching the exec.
+- `doctor`: a "kernel module" check (info; warns if the module is loaded but an installed kernel with
+  headers has no DKMS build).
+- RECOVERY.md section 5: unload and remove the module with or without WinBridge, and boot with
+  `module_blacklist=winbridge_binfmt`.
+
+### Changed
+- `winbridge-exec` with a DLL, DOS program, driver/EFI image or non-Windows file prints a clear
+  message and exits with 126 ("cannot execute") instead of 1. The DLL message points to
+  `winbridge inspect`.
+- `winbridge-exec` with a `.msi` package (reachable through the kernel module) now uses the
+  installer path (`winbridge install`): the installed program is registered and gets a menu entry.
+  Before, the package was registered as an application.
+- Version numbers in `Cargo.toml` follow the release (0.7.0; they were still 0.1.0).
+- Standalone installer: installs WinBridge itself from its git repository (built as the sudo/doas
+  user, never root; `--no-winbridge`, `--repo`, `--ref`, `--prefix`, `--reinstall`); files listed in
+  `/var/lib/winbridge-installer/installed-files` and removed by `uninstall`. Linux Mint and LMDE are
+  supported distributions. Package commands run non-interactively after one confirmation, with the
+  terminal as input. Rust is offered from the distribution where it is new enough; on
+  Debian/Ubuntu/Mint the installer shows the rustup command instead of running it.
+- Kernel module: falls back to plain Wine when WinBridge is absent (see Added); `KDIR` defaults to
+  `/lib/modules/<release>/build`; `LLVM=1` is added for clang-built kernels.
+- bubblewrap isolation passes only an allowlist of host environment variables (locale, display,
+  audio, Wine/Proton/DXVK, GPU drivers) plus per-app settings.
+- GUI: System page shows the kernel module state; Logs page uses a short date and refreshes when
+  opened; global settings revert when the CLI refuses a change.
+
+### Fixed
+- Kernel module: a runner that exists but cannot be executed (no exec bit, `noexec` mount) made every
+  PE exec fail with `EACCES`; runners are now opened before the exec is changed and skipped if they
+  fail, and builds on kernels before 6.14 use `allow_write_access`.
+- Ctrl-C/SIGTERM during the second program of one command (`redist install app vcrun-x64 vcrun-x86`)
+  killed WinBridge instead of the program; one signal thread now serves every run.
+- `winbridge stop` and SIGTERM did nothing while WinBridge waited on `wineserver -w` (unconfined runs).
+- `--no-wait` still waited for every process in the prefix.
+- Two runs started in the same second overwrote the first run's log.
+- bubblewrap: an X11 cookie in `$XDG_RUNTIME_DIR` was hidden by the tmpfs, so X11 login failed.
+- bubblewrap: the whole host environment (tokens, API keys) reached the confined program.
+- Signed profile import wrote through a predictable `/tmp` directory (symlink attack by another local
+  user); it now uses the user's cache directory.
+- Profile import silently dropped profiles whose names map to the same file name.
+- A hostile GE-Proton release tag from the GitHub API could place files outside WinBridge's
+  directories.
+- `inspect` hung on a FIFO named like a DLL; only regular files count as DLLs.
+- GUI: names starting with `-` could not be saved; the settings dialog did not fit the minimum window;
+  the page list was unreachable with Tab; callback errors were silent; failures reported only on stdout
+  showed no message; the Applications list was rebuilt every 4 s; runtime actions could run twice;
+  the Logs outcome column was pushed off-screen; 17 controls had no accessible name.
 
 ## 0.6.0 (unreleased)
 

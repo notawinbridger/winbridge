@@ -159,7 +159,7 @@ Most read commands take `--json` (for scripts and the GUI).
 | `~/.local/share/winbridge/runtimes/` | runtimes downloaded by WinBridge |
 | `~/.local/state/winbridge/logs/<id>/` | one log per run; `history.jsonl` |
 | `/var/backups/winbridge-kernel-backup/` | kernel/boot backups (root) |
-| `/usr/src/winbridge-binfmt-0.7.0/`, `/etc/modules-load.d/winbridge.conf` | kernel module sources (DKMS) and autoload (root, `winbridge kmod install --apply`) |
+| `/usr/src/winbridge-binfmt-0.7.1/`, `/etc/modules-load.d/winbridge.conf` | kernel module sources (DKMS) and autoload (root, `winbridge kmod install --apply`) |
 
 `WINBRIDGE_HOME=/some/dir` keeps everything under one directory (tests, portable use).
 
