@@ -172,6 +172,10 @@ enum Cmd {
         /// Double-click association for .exe/.msi in this user's desktop: on or off
         #[arg(long)]
         desktop: Option<String>,
+        /// Hyprland (Lua config): center floating Windows program windows: on or off
+        // Per user (refuses root) while --enable/--disable need root: together they would half-apply.
+        #[arg(long, conflicts_with_all = ["enable", "disable"])]
+        hyprland: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -310,6 +314,11 @@ struct ConfigureArgs {
     /// Global: wait for all prefix processes after a run (on/off)
     #[arg(long, requires = "global", conflicts_with = "app")]
     wait: Option<String>,
+    /// Global: look of Windows programs: windows11 (Windows 11 colours and font, applied to each
+    /// prefix on its next run; sandboxed prefixes only when created) or wine (leave new prefixes as
+    /// Wine makes them)
+    #[arg(long, requires = "global", conflicts_with = "app")]
+    theme: Option<String>,
     #[arg(long)]
     json: bool,
 }
@@ -469,6 +478,12 @@ fn cmd_configure(paths: &Paths, a: ConfigureArgs) -> Result<()> {
         if let Some(n) = a.network {
             cfg.network = on_off(&n)?;
         }
+        if let Some(t) = a.theme {
+            if !winbridge::prefix::THEMES.contains(&t.as_str()) {
+                return bail(format!("invalid theme '{t}' (use windows11 or wine)"));
+            }
+            cfg.theme = t;
+        }
         if let Some(id) = &cfg.default_runtime {
             if !runtime::discover(paths).iter().any(|r| &r.id == id) {
                 return bail(format!("runtime '{id}' not found (see `winbridge runtimes`)"));
@@ -563,7 +578,7 @@ fn cmd_configure(paths: &Paths, a: ConfigureArgs) -> Result<()> {
         eprintln!("{n}");
     }
     if app.kind == AppKind::Application && launch::desktop_file(&app.id).exists() {
-        launch::write_desktop_entry(paths, &app)?;
+        launch::write_desktop_entry(paths, &app, None)?;
     }
     if a.winecfg {
         let cfg = Config::load(paths)?;
@@ -759,6 +774,9 @@ fn real_main() -> Result<i32> {
                     a.name = n;
                     Ok(a.clone())
                 })?;
+            }
+            if app.kind == AppKind::Application {
+                launch::write_desktop_entry(&paths, &app, Some(true))?;
             }
             println!("{} ({})\n  run: winbridge run --app {}", app.name, app.id, app.id);
         }
@@ -1059,9 +1077,10 @@ fn real_main() -> Result<i32> {
                 print!("{text}");
             }
         }
-        Cmd::Integrate { enable, disable, desktop, json } => {
+        Cmd::Integrate { enable, disable, desktop, hyprland, json } => {
             // Validate before --enable/--disable change anything.
             let desktop = desktop.as_deref().map(on_off).transpose()?;
+            let hyprland = hyprland.as_deref().map(on_off).transpose()?;
             if enable {
                 system::integrate_enable()?;
             } else if disable {
@@ -1072,6 +1091,12 @@ fn real_main() -> Result<i32> {
                 Some(false) => winbridge::desktop::disable()?,
                 None => {}
             }
+            match hyprland {
+                Some(true) => winbridge::desktop::hyprland_enable()?,
+                Some(false) => winbridge::desktop::hyprland_disable()?,
+                None => {}
+            }
+            let hypr = winbridge::desktop::hyprland_status();
             let s = system::integration_status();
             let d = winbridge::desktop::status();
             if json {
@@ -1079,6 +1104,7 @@ fn real_main() -> Result<i32> {
                     "binfmt_registered": s.registered, "binfmt_persistent": s.persistent,
                     "wine_rule_masked": s.wine_masked, "handler_installed": s.handler_present,
                     "rule": system::binfmt_rule(), "desktop_file": d.desktop_file, "mime_defaults": d.defaults,
+                    "hyprland_rule": hypr,
                     "running_kernel": std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default().trim(),
                     "kernels": system::installed_kernels(),
                 })).map(|_| 0);
@@ -1087,6 +1113,7 @@ fn real_main() -> Result<i32> {
             for (t, h) in &d.defaults {
                 println!("  {t:<46} {}", if h.is_empty() { "(none)" } else { h });
             }
+            println!("hyprland window rule:    {hypr} ({})", winbridge::desktop::hypr_dir().join(winbridge::desktop::HYPR_FILE).display());
             println!("binfmt rule registered:  {}", s.registered);
             println!("persistent (boot):       {} ({})", s.persistent, system::BINFMT_CONF);
             println!("Wine DOSWin rule masked: {} ({})", s.wine_masked, system::WINE_MASK);

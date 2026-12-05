@@ -23,6 +23,8 @@ pub struct Config {
     pub isolation: String,
     /// Network access for confined programs (only enforced with `bwrap`).
     pub network: bool,
+    /// Look of Windows programs: `windows11` or `wine` (see `prefix::THEMES`).
+    pub theme: String,
 }
 
 impl Default for Config {
@@ -35,6 +37,7 @@ impl Default for Config {
             wait_for_prefix: true,
             isolation: "none".into(),
             network: true,
+            theme: "windows11".into(),
         }
     }
 }
@@ -56,6 +59,9 @@ impl Config {
     pub fn save(&self, p: &Paths) -> Result<()> {
         if !ISOLATION_MODES.contains(&self.isolation.as_str()) {
             return bail(format!("invalid isolation '{}' (set it with: winbridge configure --global --isolation none|bwrap)", self.isolation));
+        }
+        if !crate::prefix::THEMES.contains(&self.theme.as_str()) {
+            return bail(format!("invalid theme '{}' (set it with: winbridge configure --global --theme windows11|wine)", self.theme));
         }
         write_json(&p.config_file(), self)
     }

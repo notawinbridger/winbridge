@@ -176,6 +176,10 @@ impl Log {
 pub fn launch(paths: &Paths, cfg: &Config, app: &App, program: &Path, opts: &Options) -> Result<i32> {
     refuse_root()?;
     let (kind, pe) = pe_of(program)?;
+    // A hidden entry gives the shell's dock and task list this program's name and icon (StartupWMClass).
+    if app.kind == AppKind::Application && !desktop_file(&app.id).exists() {
+        let _ = write_desktop_entry(paths, app, Some(false));
+    }
     let (settings, profiles) = effective_settings(paths, app)?;
     config::validate_settings(&settings)?;
     let runtimes = runtime::discover(paths);
@@ -441,10 +445,26 @@ fn supervise(
         ));
     }
     prefix::check_links(&wineprefix)?;
+    // `ensure` would run wineboot on the host in a folder a sandboxed program may have filled (it can
+    // delete system.reg): Wine would load its planted DLLs outside the sandbox.
+    if confined && wineprefix.exists() && !prefix::exists(&wineprefix) {
+        return bail(format!(
+            "{} is incomplete (no system.reg); a sandboxed run does not repair it. delete the folder to start again",
+            wineprefix.display()
+        ));
+    }
     {
         let mut f = log.file.lock().map_err(|_| "log lock poisoned")?;
         let template = paths.data.join("templates").join(&rt.id).join("pfx");
-        prefix::ensure(rt, &wineprefix, Some(&template), &cfg.wine_debug, &mut *f)?;
+        let created = prefix::ensure(rt, &wineprefix, Some(&template), &cfg.wine_debug, &mut *f)?;
+        // Host-side Wine in a prefix a sandboxed program wrote to would run its planted DLLs and
+        // registry entries outside the sandbox: theme a sandboxed prefix only while it is new.
+        // A failed theme must not stop the program from starting.
+        if !confined || created {
+            if let Err(e) = prefix::apply_theme(rt, &wineprefix, &cfg.theme, &cfg.wine_debug, confined, &paths.cache, &mut *f) {
+                let _ = writeln!(f, "theme not applied: {e}");
+            }
+        }
     }
     if let Some(snap) = &opts.snapshot {
         *snap.borrow_mut() = program_files(&wineprefix.join("drive_c"));
@@ -706,7 +726,7 @@ pub fn install(paths: &Paths, cfg: &Config, installer: &Path, name: Option<&str>
         Ok(slot.clone())
     })?;
     if found {
-        write_desktop_entry(paths, &app)?;
+        write_desktop_entry(paths, &app, Some(true))?;
     } else {
         eprintln!(
                 "no new program found. The prefix is kept at {}.\nPick one later with `winbridge configure {} --exe <path>`, or delete it with `winbridge remove {}`",
@@ -743,44 +763,94 @@ pub fn exec_quote(path: &str) -> Option<String> {
     Some(format!("\"{}\"", path.replace('%', "%%")))
 }
 
-pub fn icon_file(paths: &Paths, app_id: &str) -> PathBuf {
-    paths.data.join("icons").join(format!("{app_id}.ico"))
+/// Where the app's icon is saved: a PNG when the program has one, else a one-image `.ico`.
+pub fn icon_files(paths: &Paths, app_id: &str) -> [PathBuf; 2] {
+    let d = paths.data.join("icons");
+    [d.join(format!("{app_id}.png")), d.join(format!("{app_id}.ico"))]
+}
+
+/// The largest image of an `.ico` file: as PNG data when it is stored as one (Vista and later), else as a
+/// one-image `.ico`. Desktop shells and Qt's ICO reader show the first image, often the 16-pixel one.
+/// Returns the bytes and whether they are a PNG.
+pub fn best_icon(ico: &[u8]) -> Option<(Vec<u8>, bool)> {
+    let le16 = |o: usize| ico.get(o..o + 2).map(|b| u16::from_le_bytes([b[0], b[1]]));
+    let le32 = |o: usize| ico.get(o..o + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+    let count = le16(4)? as usize;
+    let mut best: Option<(u32, u16, &[u8], &[u8])> = None;
+    for i in 0..count {
+        let e = ico.get(6 + i * 16..6 + i * 16 + 16)?;
+        let side = |b: u8| if b == 0 { 256 } else { b as u32 };
+        let area = side(e[0]) * side(e[1]);
+        let (size, off) = (le32(6 + i * 16 + 8)? as usize, le32(6 + i * 16 + 12)? as usize);
+        let Some(data) = ico.get(off..off.checked_add(size)?) else { continue };
+        // The directory's bit count is often 0: a bitmap's own header (biBitCount) is what gets drawn.
+        let bpp = match (data.starts_with(b"\x89PNG\r\n\x1a\n"), data.get(14..16), le16(6 + i * 16 + 6)?) {
+            (false, Some(b), _) => u16::from_le_bytes([b[0], b[1]]),
+            (true, _, 0) => 32,
+            (_, _, b) => b,
+        };
+        if best.is_none_or(|(a, b, _, _)| (area, bpp) > (a, b)) {
+            best = Some((area, bpp, e, data));
+        }
+    }
+    let (_, _, entry, data) = best?;
+    if data.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Some((data.to_vec(), true));
+    }
+    let mut one = vec![0, 0, 1, 0, 1, 0];
+    one.extend_from_slice(&entry[..8]);
+    one.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    one.extend_from_slice(&22u32.to_le_bytes());
+    one.extend_from_slice(data);
+    Some((one, false))
 }
 
 /// Save the program's own icon (from its PE resources). Returns None when it has none.
 pub fn save_icon(paths: &Paths, app: &App) -> Option<PathBuf> {
     let f = File::open(&app.exe).ok()?;
     let pe = winbridge_pe::parse(&f).ok()?;
-    let ico = winbridge_pe::extract_icon(&f, &pe).ok()??;
-    let path = icon_file(paths, &app.id);
+    let (data, png) = best_icon(&winbridge_pe::extract_icon(&f, &pe).ok()??)?;
+    let [png_path, ico_path] = icon_files(paths, &app.id);
+    let (path, other) = if png { (png_path, ico_path) } else { (ico_path, png_path) };
     std::fs::create_dir_all(path.parent()?).ok()?;
-    std::fs::write(&path, ico).ok()?;
+    // Temp file + rename: the shell reloads icons on change and must never see half a file.
+    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    if std::fs::write(&tmp, data).and_then(|_| std::fs::rename(&tmp, &path)).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return None;
+    }
+    let _ = std::fs::remove_file(other);
     Some(path)
 }
 
-pub fn write_desktop_entry(paths: &Paths, app: &App) -> Result<PathBuf> {
+/// Write the app's menu entry. `show`: Some(true) in the menu, Some(false) hidden (`NoDisplay`: the
+/// entry still gives the shell's dock and task list the program's name and icon), None as it was.
+pub fn write_desktop_entry(paths: &Paths, app: &App, show: Option<bool>) -> Result<PathBuf> {
     // Same rule as Paths: an empty WINBRIDGE_HOME means the real XDG dirs.
     if std::env::var_os("WINBRIDGE_HOME").is_some_and(|h| !h.is_empty()) {
         // Test/portable mode: never touch the real desktop menu.
         return Ok(PathBuf::new());
     }
+    let path = desktop_file(&app.id);
+    let show = show.unwrap_or_else(|| !std::fs::read_to_string(&path).is_ok_and(|t| t.lines().any(|l| l == "NoDisplay=true")));
     let me = std::env::current_exe()?.to_str().and_then(exec_quote)
         .ok_or("winbridge's own path contains characters that are unsafe in a desktop entry")?;
     let icon = save_icon(paths, app)
         .map(|p| p.display().to_string())
         .filter(|p| !p.contains(['\n', '\\']))
         .unwrap_or_else(|| "application-x-ms-dos-executable".into());
+    // Wine names X11 windows after the program file, lower case: `winemine.exe`.
     let wm_class = app.exe.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
     let body = format!(
-        "[Desktop Entry]\nType=Application\nName={}\nComment=Windows application (WinBridge)\nExec={me} run --app {}\nIcon={icon}\nCategories=X-WinBridge;\nStartupWMClass={}\nTerminal=false\n",
+        "[Desktop Entry]\nType=Application\nName={}\nComment=Windows application (WinBridge)\nExec={me} run --app {}\nIcon={icon}\nCategories=X-WinBridge;\nStartupWMClass={}\nTerminal=false\n{}",
         desktop_text(&app.name),
         app.id,
         desktop_text(&wm_class),
+        if show { "" } else { "NoDisplay=true\n" },
         icon = icon,
     );
-    let path = desktop_file(&app.id);
-    std::fs::create_dir_all(desktop_dir())?;
-    std::fs::write(&path, body).ctx(|| format!("writing {}", path.display()))?;
+    // Atomic: two runs may write it at once, and the shell rereads entries as soon as they change.
+    crate::util::write_text(&path, &body)?;
     Ok(path)
 }
 
@@ -806,7 +876,8 @@ pub fn remove(paths: &Paths, app: &App, keep_prefix: bool, purge_logs: bool) -> 
         // remove_dir_all does not follow symlinks (dosdevices/z: -> / is safe).
         std::fs::remove_dir_all(&p).ctx(|| format!("deleting {}", p.display()))?;
     }
-    for f in [desktop_file(&app.id), icon_file(paths, &app.id)] {
+    let [png, ico] = icon_files(paths, &app.id);
+    for f in [desktop_file(&app.id), png, ico] {
         if f.exists() {
             std::fs::remove_file(&f)?;
         }
@@ -931,6 +1002,42 @@ mod tests {
         assert!(text.contains("first run") && text.contains("second run"), "{text}");
     }
 
+    /// ICO with (width, bpp, data) images, offsets after the directory.
+    fn ico(images: &[(u8, u16, &[u8])]) -> Vec<u8> {
+        let mut v = vec![0, 0, 1, 0, images.len() as u8, 0];
+        let mut off = 6 + 16 * images.len() as u32;
+        for (w, bpp, d) in images {
+            v.extend_from_slice(&[*w, *w, 0, 0, 1, 0]);
+            v.extend_from_slice(&bpp.to_le_bytes());
+            v.extend_from_slice(&(d.len() as u32).to_le_bytes());
+            v.extend_from_slice(&off.to_le_bytes());
+            off += d.len() as u32;
+        }
+        for (_, _, d) in images {
+            v.extend_from_slice(d);
+        }
+        v
+    }
+
+    #[test]
+    fn best_icon_takes_the_largest_image() {
+        let png: &[u8] = b"\x89PNG\r\n\x1a\nrest";
+        // 256 px (width byte 0) stored as PNG beats 16 px and 32 px bitmaps: saved as plain PNG data.
+        assert_eq!(best_icon(&ico(&[(16, 32, b"aa"), (0, 32, png), (32, 32, b"bb")])), Some((png.to_vec(), true)));
+        // Bitmaps only: a one-image ICO of the largest, then the deepest.
+        let (one, is_png) = best_icon(&ico(&[(16, 32, b"small"), (48, 8, b"low"), (48, 32, b"deep")])).unwrap();
+        assert!(!is_png);
+        assert_eq!(one, ico(&[(48, 32, b"deep")]));
+        // Directory bit counts of 0: the bitmap header's biBitCount (bytes 14..16) decides.
+        let bmp = |bits: u8| [&[40, 0, 0, 0, 48, 0, 0, 0, 96, 0, 0, 0, 1, 0, bits, 0][..], b"pixels"].concat();
+        let (one, _) = best_icon(&ico(&[(48, 0, &bmp(4)), (48, 0, &bmp(32)), (48, 0, &bmp(8))])).unwrap();
+        assert_eq!(one, ico(&[(48, 0, &bmp(32))]));
+        // Truncated or empty files give nothing instead of panicking.
+        assert_eq!(best_icon(&[0, 0, 1, 0, 5, 0]), None);
+        let mut cut = ico(&[(32, 32, b"data")]);
+        cut.truncate(cut.len() - 1);
+        assert_eq!(best_icon(&cut), None);
+    }
     /// Two runs in one prefix where either is sandboxed would mean two wineservers on the same files.
     #[test]
     fn sandboxed_runs_do_not_share_a_live_prefix() {

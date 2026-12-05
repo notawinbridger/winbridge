@@ -154,9 +154,9 @@ sudo winbridge kmod remove --apply
 `install --apply` refuses to run unless a verified backup of the running
 kernel exists (`sudo winbridge backup`), lockdown is `[none]`,
 `sig_enforce` is off, and `dkms` is installed. It writes the sources to
-`/usr/src/winbridge-binfmt-0.7.1/`, the DKMS source-tree convention
+`/usr/src/winbridge-binfmt-0.8.0/`, the DKMS source-tree convention
 (dkms(8), `add`). It then runs `dkms add`, and
-`dkms install -m winbridge-binfmt -v 0.7.1 -k <kernel>` for each kernel with
+`dkms install -m winbridge-binfmt -v 0.8.0 -k <kernel>` for each kernel with
 headers. It writes `/etc/modules-load.d/winbridge.conf` and runs
 `modprobe winbridge_binfmt`. It stops at the first failure and prints what
 was already done. `remove --apply` undoes all of this, and running it again
@@ -191,7 +191,7 @@ sh install.sh status                       # no root needed
 sudo sh install.sh                         # install: asks before changing anything
 sudo sh install.sh uninstall
 sudo sh install.sh --no-winbridge          # module only (still clones, for kmod/)
-sudo sh install.sh --repo URL --ref v0.7.1 # another repository, tag or branch
+sudo sh install.sh --repo URL --ref v0.8.0 # another repository, tag or branch
 ```
 
 It needs network access to the repository (or a local path for `--repo`).

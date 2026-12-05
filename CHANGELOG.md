@@ -1,5 +1,40 @@
 # Changelog
 
+## 0.8.0
+
+### Added
+- Windows 11 look, on by default (`configure --global --theme windows11|wine`; GUI: Global settings >
+  Look of Windows programs). On its next run each Wine prefix gets Windows 11 colours (light surfaces,
+  accent `#0067C0`), Wine's flat `aero` theme when the prefix has it (flat menus and controls), and a
+  host font for Segoe UI and dialogs (`MS Shell Dlg`): Segoe UI, Selawik, Inter, Noto Sans or Open
+  Sans, whichever is installed. It is applied with `regedit` from outside the prefix, once per look
+  revision and Wine version (`pfx/.winbridge-theme`), and a failure never stops the program.
+  Sandboxed (`--isolation bwrap`) prefixes get it only in the run that creates them: host-side Wine
+  must not run in a prefix a sandboxed program wrote to. Proton prefixes are left alone; `wine` does
+  not undo the look in prefixes that already have it.
+- `integrate --hyprland on|off` (Hyprland Lua config): a window rule that centers floating Windows
+  program windows (Wine places dialogs and fixed-size windows in the top-left corner). It writes
+  `~/.config/hypr/winbridge.lua` and one `require` line in `user.lua` when `hyprland.lua` loads it
+  (DarkShadow's Shell), else in `hyprland.lua`; links to dotfile repositories are kept.
+  `integrate` shows its state (`hyprland_rule` in `--json`). It refuses sudo and cannot be combined
+  with `--enable`/`--disable`.
+
+### Changed
+- DKMS package `winbridge-binfmt` 0.8.0 (no module changes); `install.sh` builds it before removing 0.7.x.
+- `winbridge add` writes a menu entry (before, only `install` did). A program that is only run gets a
+  hidden entry (`NoDisplay=true`), so docks and task lists such as DarkShadow's Shell's show its name
+  and icon; `configure` keeps an entry hidden or shown.
+- Menu entry icons are the program's largest icon image, saved as PNG when the program has one (most
+  do), else as a one-image `.ico`. Before, the whole `.ico` was saved, and Qt and most docks drew its
+  first image, often the 16-pixel one. Existing entries get it at the next `add` or `configure`.
+  Entries and icons are written to a temporary file and renamed, so a shell never reads half a file.
+- Files WinBridge rewrites (`mimeapps.list`, Hyprland config) keep their permissions.
+
+### Fixed
+- A sandboxed program could delete its prefix's `system.reg`; the next sandboxed run then ran
+  `wineboot` outside the sandbox in that folder, where Wine would load the program's planted DLLs.
+  A sandboxed run now refuses a prefix folder without `system.reg`.
+
 ## 0.7.1
 
 ### Changed

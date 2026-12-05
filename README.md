@@ -28,8 +28,25 @@ For system recovery see [RECOVERY.md](RECOVERY.md) (a template: save a filled-in
 - Double-click: `winbridge integrate --desktop on` makes `.exe`/`.msi` files
   open with `winbridge open`, which installs installers and runs everything
   else. Errors show up as desktop notifications.
-- Menu entries for installed apps use the program's own icon, extracted from
-  its PE resources.
+- Menu entries for installed and added apps (`winbridge add`) use the program's
+  own icon, extracted from its PE resources (the largest image, as PNG when the
+  program has one). Programs only run get a hidden entry, so docks and task
+  lists still show their name and icon (`StartupWMClass` is the window class
+  Wine gives them, e.g. `winemine.exe`).
+- Windows 11 look (default): on its next run each Wine prefix (new or existing)
+  gets Windows 11 colours (light surfaces, accent `#0067C0`), Wine's flat
+  `aero` theme (flat menus and controls), and a Segoe UI stand-in for dialogs
+  (Segoe UI, Selawik, Inter, Noto Sans or Open Sans, whichever is installed).
+  Sandboxed (`--isolation bwrap`) prefixes get it only when a sandboxed run
+  creates them. `configure --global --theme wine` leaves new prefixes as Wine
+  makes them; it does not undo the look in prefixes that already have it.
+  Proton prefixes are left alone.
+- Hyprland (Lua config): `winbridge integrate --hyprland on` adds a window rule
+  that centers floating Windows program windows (dialogs, fixed-size windows),
+  which Wine otherwise places in the top-left corner. It writes
+  `~/.config/hypr/winbridge.lua` and one `require` line in `user.lua` when
+  `hyprland.lua` loads that (as DarkShadow's Shell does), else in
+  `hyprland.lua`; `--hyprland off` removes both. Run it without sudo.
 - `winbridge-gui` (Qt 6 / QML): applications, inspection, runtimes and
   GE-Proton download, logs, system status (kernel integration, backups,
   recovery, diagnostics), and global settings. It drives the real CLI
@@ -73,6 +90,7 @@ install -Dm644 data/winbridge-gui.desktop ~/.local/share/applications/winbridge-
 ```
 
 Double-click association for this user: `winbridge integrate --desktop on`.
+On Hyprland, center small Windows program windows: `winbridge integrate --hyprland on`.
 
 Make `./program.exe` start through WinBridge (system change: registers a
 binfmt_misc rule and masks Wine's own `DOSWin` rule; undo with `--disable`):
@@ -159,7 +177,7 @@ Most read commands take `--json` (for scripts and the GUI).
 | `~/.local/share/winbridge/runtimes/` | runtimes downloaded by WinBridge |
 | `~/.local/state/winbridge/logs/<id>/` | one log per run; `history.jsonl` |
 | `/var/backups/winbridge-kernel-backup/` | kernel/boot backups (root) |
-| `/usr/src/winbridge-binfmt-0.7.1/`, `/etc/modules-load.d/winbridge.conf` | kernel module sources (DKMS) and autoload (root, `winbridge kmod install --apply`) |
+| `/usr/src/winbridge-binfmt-0.8.0/`, `/etc/modules-load.d/winbridge.conf` | kernel module sources (DKMS) and autoload (root, `winbridge kmod install --apply`) |
 
 `WINBRIDGE_HOME=/some/dir` keeps everything under one directory (tests, portable use).
 

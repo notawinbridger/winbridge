@@ -81,6 +81,10 @@ pub fn write_text(path: &Path, text: &str) -> Result<()> {
         f.write_all(text.as_bytes())?;
         f.sync_all()?;
     }
+    // Replacing the file must not reset its mode (a private 0600 config would become 0644).
+    if let Ok(m) = std::fs::metadata(path) {
+        std::fs::set_permissions(&tmp, m.permissions())?;
+    }
     std::fs::rename(&tmp, path).ctx(|| format!("replacing {}", path.display()))
 }
 

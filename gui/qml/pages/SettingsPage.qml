@@ -102,6 +102,16 @@ Page {
             onToggled: page.set(["--network", checked ? "on" : "off"])
         }
 
+        Label { text: qsTr("Look of Windows programs") }
+        ComboBox {
+            objectName: "themeBox"
+            readonly property var choices: ["windows11", "wine"]
+            Accessible.name: qsTr("Look of Windows programs")
+            model: [qsTr("Windows 11"), qsTr("Wine default")]
+            currentIndex: page.config ? Math.max(0, choices.indexOf(page.config.theme)) : 0
+            onActivated: index => page.set(["--theme", choices[index]])
+        }
+
         Label { text: qsTr("WINEDEBUG") }
         TextField {
             objectName: "wineDebugField"

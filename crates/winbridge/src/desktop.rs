@@ -142,6 +142,105 @@ pub fn status() -> Status {
     Status { desktop_file: desktop_dir().join(OPEN_DESKTOP).exists(), defaults }
 }
 
+/// Hyprland (Lua config): `winbridge.lua` next to `hyprland.lua` holds WinBridge's window rule, and
+/// one `require` line loads it, in `user.lua` when the config loads that (desktop shells such as
+/// DarkShadow's Shell rewrite `hyprland.lua` on update, never `user.lua`), else in `hyprland.lua`.
+pub const HYPR_FILE: &str = "winbridge.lua";
+const HYPR_REQUIRE: &str = "pcall(require, \"winbridge\") -- WinBridge: center small Windows program windows";
+const HYPR_RULE: &str = r#"-- Written by WinBridge; `winbridge integrate --hyprland off` removes it (and its line in user.lua or hyprland.lua).
+-- Windows programs run under XWayland with their file name as the window class (winemine.exe). Hyprland floats
+-- their dialogs and fixed-size windows, and Wine puts those where Windows would, often the top-left corner:
+-- center them instead.
+hl.window_rule({
+    name   = "winbridge-center-floating",
+    match  = { class = "(?i)^.*\\.exe$", float = true },
+    center = true,
+})
+"#;
+
+pub fn hypr_dir() -> PathBuf {
+    match std::env::var_os("XDG_CONFIG_HOME") {
+        Some(d) if std::path::Path::new(&d).is_absolute() => PathBuf::from(d).join("hypr"),
+        _ => home().join(".config/hypr"),
+    }
+}
+
+/// The file that gets the `require` line: `user.lua` when `hyprland.lua` loads it, else `hyprland.lua`.
+fn hypr_target(dir: &std::path::Path) -> Result<PathBuf> {
+    let main = dir.join("hyprland.lua");
+    let Ok(text) = std::fs::read_to_string(&main) else {
+        return bail(format!(
+            "{} not found: only Hyprland's Lua config is supported (for hyprland.conf, add a rule that centers floating windows of class .*\\.exe yourself)",
+            main.display()
+        ));
+    };
+    let loads_user = text.lines().map(str::trim_start).filter(|l| !l.starts_with("--")).any(|l| l.contains("require, \"user\")") || l.contains("require(\"user\")"));
+    Ok(if loads_user { dir.join("user.lua") } else { main })
+}
+
+fn has_require(text: &str) -> bool {
+    text.lines().any(|l| l.trim_end() == HYPR_REQUIRE)
+}
+
+pub fn hyprland_enable() -> Result<()> {
+    if crate::util::is_root() {
+        return bail("the Hyprland rule is per user; run it without sudo");
+    }
+    hyprland_enable_in(&hypr_dir())
+}
+
+fn hyprland_enable_in(dir: &std::path::Path) -> Result<()> {
+    // A dotfile manager may link the file elsewhere: edit the real file, keep the link.
+    let target = hypr_target(dir)?;
+    let target = match std::fs::canonicalize(&target) {
+        Ok(t) => t,
+        Err(_) if target.is_symlink() => return bail(format!("{} links to a missing file; create it first", target.display())),
+        Err(_) => target,
+    };
+    crate::util::write_text(&dir.join(HYPR_FILE), HYPR_RULE)?;
+    let old = std::fs::read_to_string(&target).unwrap_or_default();
+    if !has_require(&old) {
+        let sep = if old.is_empty() || old.ends_with('\n') { "" } else { "\n" };
+        crate::util::write_text(&target, &format!("{old}{sep}{HYPR_REQUIRE}\n"))?;
+    }
+    Ok(())
+}
+
+pub fn hyprland_disable() -> Result<()> {
+    if crate::util::is_root() {
+        return bail("the Hyprland rule is per user; run it without sudo");
+    }
+    hyprland_disable_in(&hypr_dir())
+}
+
+fn hyprland_disable_in(dir: &std::path::Path) -> Result<()> {
+    for f in [dir.join("user.lua"), dir.join("hyprland.lua")] {
+        let f = std::fs::canonicalize(&f).unwrap_or(f);
+        if let Ok(old) = std::fs::read_to_string(&f) {
+            if has_require(&old) {
+                // Drop only our line, keeping the others' endings (CRLF, no final newline) as they are.
+                let new: String = old.split_inclusive('\n').filter(|l| l.trim_end() != HYPR_REQUIRE).collect();
+                crate::util::write_text(&f, &new)?;
+            }
+        }
+    }
+    let rule = dir.join(HYPR_FILE);
+    if rule.exists() {
+        std::fs::remove_file(&rule)?;
+    }
+    Ok(())
+}
+
+/// Whether the rule file exists and a config file loads it.
+pub fn hyprland_status() -> bool {
+    hyprland_status_in(&hypr_dir())
+}
+
+fn hyprland_status_in(dir: &std::path::Path) -> bool {
+    dir.join(HYPR_FILE).is_file()
+        && ["user.lua", "hyprland.lua"].iter().any(|f| std::fs::read_to_string(dir.join(f)).is_ok_and(|t| has_require(&t)))
+}
+
 /// Desktop notification for programs started without a terminal (double-click).
 pub fn notify(title: &str, body: &str, error: bool) {
     let _ = Command::new("notify-send")
@@ -154,6 +253,53 @@ mod tests {
     use super::*;
 
     const T: [&str; 2] = ["application/x-a", "application/x-b"];
+
+    #[test]
+    fn hyprland_require_goes_where_the_config_loads_it() {
+        let d = std::env::temp_dir().join(format!("wb-hypr-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        assert!(hypr_target(&d).is_err(), "no hyprland.lua: refused");
+        std::fs::write(d.join("hyprland.lua"), "-- pcall(require, \"user\")\nhl.bind()\n").unwrap();
+        assert_eq!(hypr_target(&d).unwrap(), d.join("hyprland.lua"), "a commented-out require does not count");
+        std::fs::write(d.join("hyprland.lua"), "hl.bind()\npcall(require, \"user\")\n").unwrap();
+        assert_eq!(hypr_target(&d).unwrap(), d.join("user.lua"));
+        std::fs::remove_dir_all(&d).unwrap();
+        assert!(has_require(&format!("x\n{HYPR_REQUIRE}\n")) && !has_require("pcall(require, \"winbridge\")\n"));
+        assert!(HYPR_RULE.contains("center = true") && HYPR_RULE.contains(r#"class = "(?i)^.*\\.exe$""#));
+    }
+
+    #[test]
+    fn hyprland_on_off_keeps_the_users_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = std::env::temp_dir().join(format!("wb-hypr-onoff-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        assert!(hyprland_disable_in(&d).is_ok() && !hyprland_status_in(&d), "off when never on: nothing to do");
+        std::fs::write(d.join("hyprland.lua"), "pcall(require, \"user\")\n").unwrap();
+        // CRLF and no final newline survive on/off; the mode stays private.
+        let user = "hl.bind()\r\n-- end";
+        std::fs::write(d.join("user.lua"), user).unwrap();
+        std::fs::set_permissions(d.join("user.lua"), std::fs::Permissions::from_mode(0o600)).unwrap();
+        hyprland_enable_in(&d).unwrap();
+        hyprland_enable_in(&d).unwrap();
+        let on = std::fs::read_to_string(d.join("user.lua")).unwrap();
+        assert_eq!(on.matches(HYPR_REQUIRE).count(), 1, "on twice: one line");
+        assert!(hyprland_status_in(&d));
+        assert_eq!(std::fs::metadata(d.join("user.lua")).unwrap().permissions().mode() & 0o777, 0o600);
+        // An editor that adds trailing spaces still counts as ours.
+        std::fs::write(d.join("user.lua"), on.replace(HYPR_REQUIRE, &format!("{HYPR_REQUIRE}  "))).unwrap();
+        assert!(hyprland_status_in(&d));
+        hyprland_disable_in(&d).unwrap();
+        hyprland_disable_in(&d).unwrap();
+        assert_eq!(std::fs::read_to_string(d.join("user.lua")).unwrap(), format!("{user}\n"));
+        assert!(!d.join(HYPR_FILE).exists() && !hyprland_status_in(&d));
+        // A dangling dotfile link is refused, not replaced by a plain file.
+        std::fs::remove_file(d.join("user.lua")).unwrap();
+        std::os::unix::fs::symlink(d.join("missing.lua"), d.join("user.lua")).unwrap();
+        assert!(hyprland_enable_in(&d).is_err());
+        assert!(d.join("user.lua").is_symlink());
+        std::fs::remove_dir_all(&d).unwrap();
+    }
 
     #[test]
     fn adds_and_removes_only_our_lines() {

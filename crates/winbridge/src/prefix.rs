@@ -9,6 +9,7 @@
 use crate::runtime::{Kind, Runtime};
 use crate::util::{bail, Ctx, Result};
 use std::os::unix::fs::symlink;
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -147,6 +148,122 @@ pub fn kill_server(rt: &Runtime, wineprefix: &Path) {
     let _ = Command::new(&rt.wineserver).arg("-k").envs(base_env(rt, wineprefix, "-all")).stdin(Stdio::null()).status();
 }
 
+/// Global `theme` values: `windows11` gives new and existing prefixes Windows 11 colours, flat menus and
+/// a Segoe-UI-like font; `wine` leaves prefixes as Wine makes them (it does not undo `windows11`).
+pub const THEMES: [&str; 2] = ["windows11", "wine"];
+/// Bump when `windows11_reg` changes, so prefixes get the new values on their next run.
+const WINDOWS11_REV: u32 = 1;
+/// Fonts close to Windows 11's Segoe UI, best first; the first one installed on the host is used.
+const UI_FONTS: [&str; 5] = ["Segoe UI", "Selawik", "Inter", "Noto Sans", "Open Sans"];
+
+/// Registry file for the Windows 11 look. `font`: a host font for Segoe UI and dialogs (None: keep Wine's).
+/// `aero`: the prefix has Wine's aero.msstyles, which draws controls flat like Windows 10/11.
+pub fn windows11_reg(font: Option<&str>, aero: bool) -> String {
+    // Windows 11 light palette (Fluent): Mica grey surfaces, light strokes, near-black text, accent #0067C0.
+    const COLORS: [(&str, &str); 31] = [
+        ("ActiveBorder", "229 229 229"), ("ActiveTitle", "243 243 243"), ("AppWorkSpace", "243 243 243"),
+        ("Background", "0 84 153"), ("ButtonAlternateFace", "251 251 251"), ("ButtonDkShadow", "204 204 204"),
+        ("ButtonFace", "249 249 249"), ("ButtonHilight", "255 255 255"), ("ButtonLight", "243 243 243"),
+        ("ButtonShadow", "229 229 229"), ("ButtonText", "27 27 27"), ("GradientActiveTitle", "243 243 243"),
+        ("GradientInactiveTitle", "249 249 249"), ("GrayText", "160 160 160"), ("Hilight", "0 103 192"),
+        ("HilightText", "255 255 255"), ("HotTrackingColor", "0 103 192"), ("InactiveBorder", "243 243 243"),
+        ("InactiveTitle", "249 249 249"), ("InactiveTitleText", "153 153 153"), ("InfoText", "27 27 27"),
+        ("InfoWindow", "249 249 249"), ("Menu", "249 249 249"), ("MenuBar", "249 249 249"),
+        ("MenuHilight", "0 103 192"), ("MenuText", "27 27 27"), ("Scrollbar", "243 243 243"),
+        ("TitleText", "27 27 27"), ("Window", "255 255 255"), ("WindowFrame", "229 229 229"),
+        ("WindowText", "27 27 27"),
+    ];
+    let mut s = String::from("Windows Registry Editor Version 5.00\r\n\r\n[HKEY_CURRENT_USER\\Control Panel\\Colors]\r\n");
+    for (k, v) in COLORS {
+        s += &format!("\"{k}\"=\"{v}\"\r\n");
+    }
+    // Flat menus come with the aero theme (ThemeManager's FlatMenu only stores the pre-theme value).
+    if aero {
+        s += "\r\n[HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\ThemeManager]\r\n\"ThemeActive\"=\"1\"\r\n\"DllName\"=\"C:\\\\windows\\\\resources\\\\themes\\\\aero\\\\aero.msstyles\"\r\n\"ColorName\"=\"Blue\"\r\n\"SizeName\"=\"NormalSize\"\r\n";
+    }
+    if let Some(f) = font {
+        if f != "Segoe UI" {
+            // Programs that ask for Segoe UI by name get the stand-in instead of a random fallback.
+            s += "\r\n[HKEY_CURRENT_USER\\Software\\Wine\\Fonts\\Replacements]\r\n";
+            for n in ["Segoe UI", "Segoe UI Variable", "Segoe UI Variable Text", "Segoe UI Variable Display"] {
+                s += &format!("\"{n}\"=\"{f}\"\r\n");
+            }
+        }
+        // Dialogs ask for "MS Shell Dlg"; their layout is in dialog units, so it scales with the font.
+        s += &format!(
+            "\r\n[HKEY_LOCAL_MACHINE\\Software\\Microsoft\\Windows NT\\CurrentVersion\\FontSubstitutes]\r\n\"MS Shell Dlg\"=\"{f}\"\r\n\"MS Shell Dlg 2\"=\"{f}\"\r\n"
+        );
+    }
+    s
+}
+
+/// The first of `UI_FONTS` among the families `fc-list : family` printed.
+fn pick_ui_font(fc_list: &str) -> Option<&'static str> {
+    let have: BTreeSet<&str> = fc_list.lines().flat_map(|l| l.split(',')).map(str::trim).collect();
+    UI_FONTS.into_iter().find(|f| have.contains(f))
+}
+
+/// A small regular file's text. No link, FIFO or device: a program in the prefix could plant one.
+fn read_marker(path: &Path) -> Option<String> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    let f = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path).ok()?;
+    if !f.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut s = String::new();
+    f.take(256).read_to_string(&mut s).ok()?;
+    Some(s)
+}
+
+/// Give the prefix the global theme, once per theme revision and runtime version (a Wine update may
+/// reset colours). Wine runtimes only: Proton prefixes belong to Proton. `tmp`: a private directory
+/// for the registry file, which regedit reads from outside the prefix (the sandbox has no `Z:`).
+/// `flush`: wait for the Wine server to save the registry, for a sandboxed run's own server. Only when
+/// nothing else runs in the prefix: `wineserver -w` waits for every program in it.
+pub fn apply_theme(rt: &Runtime, wineprefix: &Path, theme: &str, wine_debug: &str, flush: bool, tmp: &Path, log: &mut dyn std::io::Write) -> Result<()> {
+    if theme != "windows11" || rt.kind != Kind::Wine {
+        return Ok(());
+    }
+    let marker = wineprefix.join(".winbridge-theme");
+    let stamp = format!("windows11 {WINDOWS11_REV} {} {}\n", rt.id, rt.version);
+    if read_marker(&marker).is_some_and(|m| m == stamp) {
+        return Ok(());
+    }
+    let fonts = Command::new("fc-list").args([":", "family"]).stdin(Stdio::null()).stderr(Stdio::null()).output();
+    let font = fonts.ok().and_then(|o| pick_ui_font(&String::from_utf8_lossy(&o.stdout)));
+    let aero = wineprefix.join("drive_c/windows/resources/themes/aero/aero.msstyles").is_file();
+    std::fs::create_dir_all(tmp)?;
+    let reg = tmp.join(format!("theme-{}.reg", std::process::id()));
+    std::fs::write(&reg, windows11_reg(font, aero))?;
+    let mut env = base_env(rt, wineprefix, wine_debug);
+    env.push(("WINEDLLOVERRIDES".into(), "winemenubuilder.exe=d;mshtml=d".into()));
+    let out = Command::new(&rt.wine)
+        .arg("regedit")
+        .arg("/S")
+        .arg(format!("\\\\?\\unix{}", reg.display()))
+        .envs(env)
+        .stdin(Stdio::null())
+        .output();
+    let _ = std::fs::remove_file(&reg);
+    let out = out.ctx(|| format!("starting {}", rt.wine.display()))?;
+    log.write_all(&out.stderr)?;
+    if !out.status.success() {
+        return bail(format!("regedit failed ({})", out.status));
+    }
+    // A sandboxed run starts its own wineserver, which reads the registry from disk: flush it first.
+    // An unconfined run shares the running server, which already has the new values.
+    if flush {
+        wait_server(rt, wineprefix, wine_debug);
+    }
+    // O_NOFOLLOW: a sandboxed program can write in the prefix and could plant a link here.
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).custom_flags(libc::O_NOFOLLOW).open(&marker)?;
+    std::io::Write::write_all(&mut f, stamp.as_bytes())?;
+    writeln!(log, "theme windows11 applied (font {}, aero {aero})", font.unwrap_or("unchanged"))?;
+    Ok(())
+}
+
 fn is_link_to(p: &Path, target: &Path) -> bool {
     std::fs::read_link(p).is_ok_and(|t| t == target)
 }
@@ -236,6 +353,67 @@ fn unlink_home_folders(drive_c: &Path) -> Result<()> {
 mod tests {
     use super::*;
 
+
+
+    #[test]
+    fn marker_read_refuses_links_and_fifos() {
+        let d = fake_prefix();
+        std::fs::write(d.join("real"), "windows11 1 x y\n").unwrap();
+        assert_eq!(read_marker(&d.join("real")).as_deref(), Some("windows11 1 x y\n"));
+        symlink(d.join("real"), d.join("link")).unwrap();
+        assert_eq!(read_marker(&d.join("link")), None);
+        let fifo = std::ffi::CString::new(d.join("fifo").to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        assert_eq!(read_marker(&d.join("fifo")), None, "a FIFO must not block the launch");
+        std::fs::remove_dir_all(d.parent().unwrap()).unwrap();
+    }
+    #[test]
+    fn windows11_theme_registry() {
+        assert_eq!(pick_ui_font("DejaVu Sans\nInter,Inter Light\nNoto Sans\n"), Some("Inter"));
+        assert_eq!(pick_ui_font("Inter Display\nDejaVu Sans\n"), None, "only exact family names count");
+        let r = windows11_reg(Some("Inter"), true);
+        assert!(r.starts_with("Windows Registry Editor Version 5.00\r\n"));
+        assert!(r.contains("\"Hilight\"=\"0 103 192\"\r\n") && !r.contains("FlatMenu"));
+        assert!(r.contains("\"DllName\"=\"C:\\\\windows\\\\resources\\\\themes\\\\aero\\\\aero.msstyles\""));
+        assert!(r.contains("\"Segoe UI\"=\"Inter\"") && r.contains("\"MS Shell Dlg 2\"=\"Inter\""));
+        assert!(r.is_ascii() && !r.replace("\r\n", "").contains('\n'), "CRLF only");
+        // No aero theme in the prefix: leave ThemeManager's theme alone. Segoe UI installed: no replacement.
+        let r = windows11_reg(Some("Segoe UI"), false);
+        assert!(!r.contains("DllName") && !r.contains("Replacements") && r.contains("\"MS Shell Dlg\"=\"Segoe UI\""));
+        assert!(!windows11_reg(None, true).contains("FontSubstitutes"));
+    }
+
+    /// `wineserver -w` waits for every program in the prefix: an unconfined run sharing the prefix
+    /// with a running program must not call it, or the launch blocks until that program exits.
+    #[test]
+    fn apply_theme_waits_for_the_server_only_when_flushing() {
+        use std::os::unix::fs::PermissionsExt;
+        let pfx = fake_prefix();
+        let root = pfx.parent().unwrap().to_path_buf();
+        let calls = root.join("calls");
+        let tool = |name: &str| {
+            let p = root.join(name);
+            std::fs::write(&p, format!("#!/bin/sh\necho {name} \"$@\" >> '{}'\n", calls.display())).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            p
+        };
+        let rt = Runtime {
+            id: "wine-test".into(), kind: Kind::Wine, version: "1".into(), source: "test".into(), root: root.clone(),
+            wine: tool("wine"), wineserver: tool("wineserver"), proton: None, builtin_dirs: vec![], arches: vec![],
+        };
+        let tmp = root.join("tmp dir");
+        let calls_now = || std::fs::read_to_string(&calls).unwrap_or_default();
+        apply_theme(&rt, &pfx, "windows11", "-all", false, &tmp, &mut Vec::new()).unwrap();
+        let c = calls_now();
+        assert!(c.starts_with("wine regedit /S \\\\?\\unix/") && !c.contains("wineserver"), "{c}");
+        // Marker written: the next run does nothing.
+        apply_theme(&rt, &pfx, "windows11", "-all", false, &tmp, &mut Vec::new()).unwrap();
+        assert_eq!(calls_now(), c);
+        std::fs::remove_file(pfx.join(".winbridge-theme")).unwrap();
+        apply_theme(&rt, &pfx, "windows11", "-all", true, &tmp, &mut Vec::new()).unwrap();
+        assert!(calls_now().ends_with("wineserver -w\n"), "{}", calls_now());
+        std::fs::remove_dir_all(root).unwrap();
+    }
     fn fake_prefix() -> PathBuf {
         static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let n = N.fetch_add(1, std::sync::atomic::Ordering::SeqCst);

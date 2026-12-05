@@ -256,6 +256,24 @@ Item {
             verify(findChild(bar, "pageList").activeFocus, "Tab must reach the page list")
         }
 
+        function test_settings_page_theme_round_trip() {
+            const page = createTemporaryObject(settingsComp, root)
+            tryVerify(() => page.config !== null, 10000)
+            waitIdle()
+            const box = findChild(page, "themeBox")
+            compare(page.config.theme, "windows11")
+            compare(box.currentIndex, 0)
+            // Chosen in the combo, as a user does: the CLI must save the matching value.
+            box.forceActiveFocus()
+            keyClick(Qt.Key_Down)
+            tryVerify(() => page.config.theme === "wine", 10000)
+            compare(box.currentIndex, 1)
+            waitIdle()
+            keyClick(Qt.Key_Up)
+            tryVerify(() => page.config.theme === "windows11", 10000)
+            compare(box.currentIndex, 0)
+        }
+
         // A refused change must not leave the control showing a value that was not saved.
         function test_settings_page_reverts_failed_change() {
             const page = createTemporaryObject(settingsComp, root)
