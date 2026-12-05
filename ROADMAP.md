@@ -22,7 +22,7 @@
 - [x] Icon extraction from PE resources (RT_GROUP_ICON to .ico) for menu entries
 - [x] Qt 6 / QML GUI driven by `winbridge … --json`: apps, inspect, runtimes,
       logs, system (kernel/binfmt/backups/recovery/doctor), settings
-- [x] Automated GUI tests (Qt Quick Test, 29 cases against the real CLI plus 1 against a fake CLI: `gui/tests/run.sh`)
+- [x] Automated GUI tests (Qt Quick Test, 30 cases against the real CLI plus 1 against a fake CLI: `gui/tests/run.sh`)
 - [x] Proton tested end to end with GE-Proton11-14 (unconfined and under bwrap)
 
 ## Milestone 3: isolation and robustness (done, except as noted)
@@ -48,10 +48,11 @@
 - [x] Publishing tooling for a signed collection: `profiles bundle`, `scripts/sign-profiles.sh`, `profiles/`
 - [x] Real programs tested (docs/compatibility.md): PuTTY, 7-Zip, Notepad++ all work with default
       settings, so the collection correctly holds no profiles yet
-- [x] Wine Mono for .NET programs: `redist install <app> mono`, verified against the app's Wine (unit-tested; not run end to end yet)
-- [ ] More programs, especially Direct3D games and .NET applications, where profiles are more likely to be needed.
-      Downloaded and checksum-verified on 2026-12-05 (`~/.cache/winbridge-compat/`): KeePass 2.62 (.NET, `.msi`),
-      Godot 4.7.2 (Direct3D 12), PPSSPP 1.20.4 (Direct3D 9/11), Wine Mono 11.3.0. Running them needs the user's approval
+- [x] Wine Mono for .NET programs: `redist install <app> mono`, verified against the app's Wine
+- [x] Direct3D and .NET programs tested (docs/compatibility.md): KeePass 2.62 on Wine Mono, Godot 4.7.2
+      (OpenGL by default; forced Direct3D 12 needs Proton here), PPSSPP 1.20.4 (Direct3D 11 on Wine and DXVK).
+      None needed a profile
+- [ ] More programs, especially commercial Direct3D 9/11 games, where profiles are more likely to be needed
 - [x] Missing shared libraries of a runtime are detected (`doctor`, and after `update --wine`)
 
 ## Research track (no system changes without approval)
@@ -62,5 +63,6 @@
 - [x] Kernel module installed on the development machine (by `install.sh`, DKMS, both kernels); 0.7 to 0.8
       upgrade run for real; `kmod install --apply` run (backup verified, 52623 files); taint flags confirmed
       (12288 = O + E); pacman's DKMS hooks present and `AUTOINSTALL="yes"`
-- [ ] Kernel module: confirm the DKMS rebuild after a real kernel update, `./setup.msi` with a real package,
-      and `kmod remove --apply` (each needs the user's approval)
+- [x] `kmod remove --apply` and `kmod install --apply` run for real (2026-12-05); `./KeePass-2.62.msi`
+      started through the module opens the setup wizard via WinBridge's installer path
+- [ ] Kernel module: confirm the DKMS rebuild after a real kernel update

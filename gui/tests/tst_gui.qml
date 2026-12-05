@@ -315,6 +315,21 @@ Item {
             verify(page.runtimeIds === ids, "runtime list replaced although nothing changed")
         }
 
+        function test_app_row_shows_memory_of_running_app() {
+            const page = createTemporaryObject(appsComp, root)
+            tryVerify(() => page.apps.length === 1, 10000)
+            waitIdle()
+            const badge = () => findChild(page, "runningBadge")
+            tryVerify(() => badge() !== null, 5000)
+            compare(badge().level, "running")
+            const before = page.apps
+            const m = {}
+            m[page.apps[0].id] = 95 * 1024 + 1
+            page.memory = m
+            compare(badge().level, "running · 96 MB")
+            verify(page.apps === before, "a memory update must not rebuild the list")
+        }
+
         // Exceptions in a result callback (for example invalid JSON) must not vanish silently.
         function test_callback_errors_are_reported() {
             ignoreWarning(new RegExp("JSON"))

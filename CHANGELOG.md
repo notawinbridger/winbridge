@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.10.0
+
+### Added
+- `winbridge ps [--json]`: running apps with PID, uptime, the number of processes in their prefix
+  and their memory (summed PSS, so shared libraries count once; sandboxed programs included). `list
+  --json` has `processes` and `memory_kb` for running apps, and the GUI shows the memory next to
+  "running" without rebuilding the list on every poll.
+- docs/compatibility.md: Direct3D and .NET results (KeePass 2.62 on Wine Mono, Godot 4.7.2,
+  PPSSPP 1.20.4) on Wine 11.23 and GE-Proton11-14, all confined with the network off.
+
+### Changed
+- `redist install <app> mono` is now tested end to end (KeePass 2.62).
+- DKMS package `winbridge-binfmt` 0.10.0 (no module changes).
+
 ## 0.9.0
 
 ### Added

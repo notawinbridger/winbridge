@@ -402,6 +402,32 @@ pub fn running(paths: &Paths, app_id: &str) -> Option<Running> {
     }
 }
 
+/// Processes using a Wine prefix (its `WINEPREFIX` in their environment) and their summed
+/// proportional memory (PSS, KiB): shared libraries count once across them, not once per process.
+/// Only this user's processes are readable; that is every process WinBridge started.
+pub fn prefix_usage(wineprefix: &Path) -> (usize, u64) {
+    let want = wineprefix.as_os_str().as_encoded_bytes();
+    let want = want.strip_suffix(b"/").unwrap_or(want);
+    let (mut procs, mut pss) = (0, 0);
+    let Ok(rd) = std::fs::read_dir("/proc") else { return (0, 0) };
+    for e in rd.flatten() {
+        let name = e.file_name();
+        if !name.as_encoded_bytes().iter().all(u8::is_ascii_digit) {
+            continue;
+        }
+        let Ok(env) = std::fs::read(e.path().join("environ")) else { continue };
+        // Proton writes the prefix with a trailing slash.
+        let uses = env.split(|b| *b == 0).filter_map(|v| v.strip_prefix(b"WINEPREFIX=")).any(|v| v.strip_suffix(b"/").unwrap_or(v) == want);
+        if !uses {
+            continue;
+        }
+        procs += 1;
+        let rollup = std::fs::read_to_string(e.path().join("smaps_rollup")).unwrap_or_default();
+        pss += rollup.lines().find_map(|l| l.strip_prefix("Pss:")).and_then(|v| v.trim().trim_end_matches("kB").trim().parse::<u64>().ok()).unwrap_or(0);
+    }
+    (procs, pss)
+}
+
 /// Stop a running app: kill its sandbox, or every process in its prefix.
 pub fn stop(paths: &Paths, app_id: &str) -> Result<bool> {
     let Some(r) = running(paths, app_id) else { return Ok(false) };
@@ -1028,6 +1054,22 @@ mod tests {
         v
     }
 
+
+    #[test]
+    fn prefix_usage_counts_processes_of_that_prefix() {
+        let pfx = std::env::temp_dir().join(format!("wb-usage-{}/pfx", std::process::id()));
+        let none = prefix_usage(&pfx);
+        assert_eq!(none, (0, 0));
+        // Proton's form: a trailing slash.
+        let mut child = Command::new("sleep").arg("30").env("WINEPREFIX", format!("{}/", pfx.display())).spawn().unwrap();
+        let mut other = Command::new("sleep").arg("30").env("WINEPREFIX", format!("{}x", pfx.display())).spawn().unwrap();
+        let (procs, pss) = prefix_usage(&pfx);
+        let _ = child.kill();
+        let _ = other.kill();
+        let _ = (child.wait(), other.wait());
+        assert_eq!(procs, 1, "only the process of this prefix");
+        assert!(pss > 0);
+    }
     #[test]
     fn best_icon_takes_the_largest_image() {
         let png: &[u8] = b"\x89PNG\r\n\x1a\nrest";

@@ -7,6 +7,8 @@ ItemDelegate {
 
     required property var modelData
     readonly property var app: modelData
+    // Memory of the running app's prefix in KiB; -1 when unknown.
+    property real memoryKb: -1
 
     signal runRequested
     signal stopRequested
@@ -31,8 +33,9 @@ ItemDelegate {
                     Layout.fillWidth: true
                 }
                 StatusBadge {
+                    objectName: "runningBadge"
                     visible: root.app.running
-                    level: "running"
+                    level: root.memoryKb >= 0 ? qsTr("running · %1 MB").arg(Math.ceil(root.memoryKb / 1024)) : "running"
                     tone: "#2e86c1"
                 }
                 StatusBadge {

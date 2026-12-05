@@ -20,6 +20,9 @@ For system recovery see [RECOVERY.md](RECOVERY.md) (a template: save a filled-in
   7-Zip SFX, admin manifest, overlay) and DLL dependency resolution against the
   program directory, the prefix and the runtime's built-in DLLs, with advice
   for missing redistributables.
+- `winbridge ps [--json]`: running apps with their processes, uptime and memory (summed PSS of
+  every process in the prefix, sandboxed ones included; apps sharing a prefix show the same
+  total). The GUI shows the memory next to "running".
 - `list`, `runtimes`, `configure`, `logs`, `doctor`, `remove`, `update`
   (package update check, verified GE-Proton download), `backup`, `restore`,
   `recovery`, `integrate` (binfmt_misc handler), `kmod` (optional kernel module).
@@ -67,8 +70,8 @@ For system recovery see [RECOVERY.md](RECOVERY.md) (a template: save a filled-in
 - `winbridge redist install <app> vcrun-x64 vcrun-x86`: Microsoft's Visual C++ runtime,
   Authenticode-verified before it runs (needs `osslsigncode`).
 - `winbridge redist install <app> mono`: Wine Mono for .NET Framework programs, the version
-  the app's Wine expects, checked against the SHA-256 in that Wine's `appwiz.cpl`. Unit-tested
-  only so far: the download and install have not been run end to end.
+  the app's Wine expects, checked against the SHA-256 in that Wine's `appwiz.cpl` (tested with
+  KeePass 2.62, see docs/compatibility.md).
 
 Tested programs: see [docs/compatibility.md](docs/compatibility.md).
 
@@ -180,7 +183,7 @@ Most read commands take `--json` (for scripts and the GUI).
 | `~/.local/share/winbridge/runtimes/` | runtimes downloaded by WinBridge |
 | `~/.local/state/winbridge/logs/<id>/` | one log per run; `history.jsonl` |
 | `/var/backups/winbridge-kernel-backup/` | kernel/boot backups (root) |
-| `/usr/src/winbridge-binfmt-0.9.0/`, `/etc/modules-load.d/winbridge.conf` | kernel module sources (DKMS) and autoload (root, `winbridge kmod install --apply`) |
+| `/usr/src/winbridge-binfmt-0.10.0/`, `/etc/modules-load.d/winbridge.conf` | kernel module sources (DKMS) and autoload (root, `winbridge kmod install --apply`) |
 
 `WINBRIDGE_HOME=/some/dir` keeps everything under one directory (tests, portable use).
 

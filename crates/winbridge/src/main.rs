@@ -67,6 +67,11 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// Running applications: processes in their prefix, uptime and memory (PSS)
+    Ps {
+        #[arg(long)]
+        json: bool,
+    },
     /// List compatibility runtimes; remove or clean up ones WinBridge downloaded
     Runtimes {
         #[arg(long)]
@@ -802,6 +807,44 @@ fn real_main() -> Result<i32> {
             println!("{} ({})\n  program: {}\n  run:     winbridge run --app {}", app.name, app.id, app.exe.display(), app.id);
         }
         Cmd::Inspect { file, json } => cmd_inspect(&paths, &cfg, &file, json)?,
+        Cmd::Ps { json } => {
+            let db = AppDb::load(&paths)?;
+            let now = winbridge::util::now();
+            let rows: Vec<serde_json::Value> = db
+                .apps
+                .iter()
+                .filter_map(|a| launch::running(&paths, &a.id).map(|r| (a, r)))
+                .map(|(a, r)| {
+                    let (procs, pss) = launch::prefix_usage(&r.wineprefix);
+                    serde_json::json!({
+                        "id": a.id, "name": a.name, "pid": r.pid, "runtime": r.runtime, "confined": r.confined,
+                        "uptime_s": now.saturating_sub(r.started), "processes": procs, "memory_kb": pss,
+                        "wineprefix": r.wineprefix,
+                    })
+                })
+                .collect();
+            if json {
+                print_json(&rows)?;
+            } else if rows.is_empty() {
+                println!("no application is running");
+            } else {
+                println!("{:<30} {:>8} {:>9} {:>6} {:>9}  RUNTIME", "APP", "PID", "UPTIME", "PROCS", "MEMORY");
+                for r in &rows {
+                    let up = r["uptime_s"].as_u64().unwrap_or(0);
+                    println!(
+                        "{:<30} {:>8} {:>9} {:>6} {:>6} MB  {}{}",
+                        r["id"].as_str().unwrap_or(""),
+                        r["pid"].as_u64().unwrap_or(0),
+                        format!("{}:{:02}:{:02}", up / 3600, up / 60 % 60, up % 60),
+                        r["processes"].as_u64().unwrap_or(0),
+                        r["memory_kb"].as_u64().unwrap_or(0).div_ceil(1024),
+                        r["runtime"].as_str().unwrap_or(""),
+                        if r["confined"].as_bool() == Some(true) { " (bwrap)" } else { "" },
+                    );
+                }
+                println!("MEMORY: proportional set size of every process in the prefix (shared libraries counted once)");
+            }
+        }
         Cmd::List { json } => {
             let db = AppDb::load(&paths)?;
             if json {
@@ -810,7 +853,13 @@ fn real_main() -> Result<i32> {
                     .iter()
                     .map(|a| {
                         let mut v = serde_json::to_value(a).unwrap_or_default();
-                        v["running"] = serde_json::json!(launch::running(&paths, &a.id).is_some());
+                        let run = launch::running(&paths, &a.id);
+                        v["running"] = serde_json::json!(run.is_some());
+                        if let Some(r) = run {
+                            let (procs, pss) = launch::prefix_usage(&r.wineprefix);
+                            v["processes"] = serde_json::json!(procs);
+                            v["memory_kb"] = serde_json::json!(pss);
+                        }
                         v["shared_with"] = serde_json::json!(db.sharing_prefix(a).map(|o| &o.id).collect::<Vec<_>>());
                         v
                     })

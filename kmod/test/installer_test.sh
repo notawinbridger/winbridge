@@ -157,7 +157,7 @@ if [ -n "${WB_TEST_E2E:-}" ]; then
         git -C "$repo" -c user.name=t -c user.email=t@t.invalid commit -qm t && git -C "$repo" tag e2e
     (WB_NO_MAIN=1 . "$S" && YES=1 && REPO_URL=file://$repo && REPO_REF=e2e && PREFIX=$tmp/prefix &&
         MANIFEST=$tmp/prefix/manifest && fetch_sources && install_winbridge) >"$tmp/e2e.log" 2>&1 || tail -20 "$tmp/e2e.log"
-    check "e2e: built from git" "$("$tmp/prefix/bin/winbridge" --version 2>&1 || true) $(readlink "$tmp/prefix/bin/winbridge-exec")" "winbridge 0.9.0 winbridge"
+    check "e2e: built from git" "$("$tmp/prefix/bin/winbridge" --version 2>&1 || true) $(readlink "$tmp/prefix/bin/winbridge-exec")" "winbridge 0.10.0 winbridge"
     check "e2e: manifest" "$(cat "$tmp/prefix/manifest" 2>/dev/null)" "$tmp/prefix/bin/winbridge
 $tmp/prefix/bin/winbridge-exec"
 fi

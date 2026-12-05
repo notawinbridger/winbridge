@@ -113,3 +113,14 @@ fn remove_never_deletes_a_prefix_another_app_uses() {
     assert_eq!(left["apps"][0]["id"], "b-00000000");
     std::fs::remove_dir_all(h).unwrap();
 }
+
+#[test]
+fn ps_lists_nothing_when_nothing_runs() {
+    let h = home("ps");
+    let o = wb(&h, &["ps"]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!(String::from_utf8_lossy(&o.stdout).trim(), "no application is running");
+    let o = wb(&h, &["ps", "--json"]);
+    assert_eq!(serde_json::from_slice::<serde_json::Value>(&o.stdout).unwrap(), serde_json::json!([]));
+    std::fs::remove_dir_all(h).unwrap();
+}

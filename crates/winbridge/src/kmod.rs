@@ -18,9 +18,9 @@ use std::process::Command;
 pub const MODULE: &str = "winbridge_binfmt";
 pub const PACKAGE: &str = "winbridge-binfmt";
 /// Must match `PACKAGE_VERSION` in `kmod/dkms.conf` (checked by a test).
-pub const VERSION: &str = "0.9.0";
+pub const VERSION: &str = "0.10.0";
 /// DKMS source tree convention: `/usr/src/<module>-<module-version>/` (dkms(8), `add`).
-pub const SRC_DIR: &str = "/usr/src/winbridge-binfmt-0.9.0";
+pub const SRC_DIR: &str = "/usr/src/winbridge-binfmt-0.10.0";
 pub const AUTOLOAD: &str = "/etc/modules-load.d/winbridge.conf";
 pub const SYS_MODULE: &str = "/sys/module/winbridge_binfmt";
 pub const INTERPRETER_PARAM: &str = "/sys/module/winbridge_binfmt/parameters/interpreter";
@@ -643,16 +643,16 @@ mod tests {
         ]);
         let writes: Vec<&str> = p.iter().filter_map(|s| if let Step::Write { path, .. } = s { Some(path.as_str()) } else { None }).collect();
         assert_eq!(writes, [
-            "/usr/src/winbridge-binfmt-0.9.0/winbridge_binfmt.c",
-            "/usr/src/winbridge-binfmt-0.9.0/wb_pe.h",
-            "/usr/src/winbridge-binfmt-0.9.0/Makefile",
-            "/usr/src/winbridge-binfmt-0.9.0/dkms.conf",
+            "/usr/src/winbridge-binfmt-0.10.0/winbridge_binfmt.c",
+            "/usr/src/winbridge-binfmt-0.10.0/wb_pe.h",
+            "/usr/src/winbridge-binfmt-0.10.0/Makefile",
+            "/usr/src/winbridge-binfmt-0.10.0/dkms.conf",
             "/etc/modules-load.d/winbridge.conf",
         ]);
         assert_eq!(runs(&p), [
-            "dkms add -m winbridge-binfmt -v 0.9.0",
-            "dkms install -m winbridge-binfmt -v 0.9.0 -k 6.18.66-1-lts",
-            "dkms install -m winbridge-binfmt -v 0.9.0 -k 7.3.6-arch1-2",
+            "dkms add -m winbridge-binfmt -v 0.10.0",
+            "dkms install -m winbridge-binfmt -v 0.10.0 -k 6.18.66-1-lts",
+            "dkms install -m winbridge-binfmt -v 0.10.0 -k 7.3.6-arch1-2",
             "modprobe winbridge_binfmt",
         ]);
         assert_eq!(p.last(), Some(&Step::Check { gate: Gate::ModuleLoaded }));
@@ -681,10 +681,10 @@ mod tests {
         let rmdir = p.iter().position(|s| matches!(s, Step::RemoveDir { .. })).unwrap();
         let first_write = p.iter().position(|s| matches!(s, Step::Write { .. })).unwrap();
         assert!(rm < rmdir && rmdir < first_write);
-        assert_eq!(runs(&p)[0], "dkms remove -m winbridge-binfmt -v 0.9.0 --all");
+        assert_eq!(runs(&p)[0], "dkms remove -m winbridge-binfmt -v 0.10.0 --all");
         // After the remove the version must be added and installed again on every kernel.
-        assert!(runs(&p).contains(&"dkms add -m winbridge-binfmt -v 0.9.0".to_string()));
-        assert!(runs(&p).contains(&"dkms install -m winbridge-binfmt -v 0.9.0 -k 7.3.6-arch1-2".to_string()));
+        assert!(runs(&p).contains(&"dkms add -m winbridge-binfmt -v 0.10.0".to_string()));
+        assert!(runs(&p).contains(&"dkms install -m winbridge-binfmt -v 0.10.0 -k 7.3.6-arch1-2".to_string()));
         // Different sources unknown to DKMS: no dkms remove (it would fail), just replace.
         f.dkms.clear();
         assert!(!runs(&install_plan(&f)).iter().any(|r| r.contains("remove")));
@@ -711,8 +711,8 @@ mod tests {
         f.autoload = true;
         assert_eq!(remove_plan(&f), vec![
             run(&["modprobe", "-r", "winbridge_binfmt"]),
-            run(&["dkms", "remove", "-m", "winbridge-binfmt", "-v", "0.9.0", "--all"]),
-            Step::RemoveDir { path: "/usr/src/winbridge-binfmt-0.9.0".into() },
+            run(&["dkms", "remove", "-m", "winbridge-binfmt", "-v", "0.10.0", "--all"]),
+            Step::RemoveDir { path: "/usr/src/winbridge-binfmt-0.10.0".into() },
             Step::RemoveFile { path: "/etc/modules-load.d/winbridge.conf".into() },
         ]);
     }
@@ -737,11 +737,11 @@ mod tests {
     #[test]
     fn dkms_status_lines() {
         // Formats from do_status / do_status_weak in /usr/bin/dkms (dkms 3.4.5).
-        let text = "winbridge-binfmt/0.9.0, 7.3.6-arch1-2, x86_64: installed\n\
-                    winbridge-binfmt/0.9.0, 6.18.66-1-lts, x86_64: built (Original modules exist)\n\
+        let text = "winbridge-binfmt/0.10.0, 7.3.6-arch1-2, x86_64: installed\n\
+                    winbridge-binfmt/0.10.0, 6.18.66-1-lts, x86_64: built (Original modules exist)\n\
                     winbridge-binfmt/0.6.9: added\n\
                     winbridge-binfmt/0.6.8: broken\n\
-                    winbridge-binfmt, 0.9.0, 7.4.0-arch1-1, x86_64: installed-weak from 7.3.6-arch1-2\n\
+                    winbridge-binfmt, 0.10.0, 7.4.0-arch1-1, x86_64: installed-weak from 7.3.6-arch1-2\n\
                     nvidia/580.1, 7.3.6-arch1-2, x86_64: installed\n\
                     Error! nonsense\n";
         let e = parse_dkms_status(text);

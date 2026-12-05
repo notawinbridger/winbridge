@@ -13,6 +13,8 @@ Page {
     property string message: ""
     property var pendingRemove: null
     property string listJson: ""
+    // id -> memory (KiB) of running apps; kept apart from `apps`, which changes far less often
+    property var memory: ({})
     // CLI calls of refresh() still running; the poll timer skips a tick instead of piling up processes.
     property int pending: 0
 
@@ -25,9 +27,21 @@ Page {
             page.pending--
             if (code !== 0) {
                 page.message = err.trim()
-            } else if (out !== page.listJson) {
-                page.apps = JSON.parse(out)
-                page.listJson = out
+            } else {
+                const apps = JSON.parse(out)
+                const memory = {}
+                for (const a of apps) {
+                    if (a.memory_kb !== undefined)
+                        memory[a.id] = a.memory_kb
+                    delete a.memory_kb
+                    delete a.processes
+                }
+                const key = JSON.stringify(apps)
+                if (key !== page.listJson) {
+                    page.apps = apps
+                    page.listJson = key
+                }
+                page.memory = memory
             }
         })
         Backend.call(["runtimes", "--json"], (code, out) => {
@@ -89,6 +103,7 @@ Page {
             model: page.apps
             spacing: 4
             delegate: AppDelegate {
+                memoryKb: page.memory[app.id] ?? -1
                 onRunRequested: {
                     page.message = Backend.launch(["run", "--app", app.id])
                                    ? qsTr("Started %1").arg(app.name) : qsTr("Could not start winbridge")

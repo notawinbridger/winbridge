@@ -24,3 +24,27 @@ program needs non-default settings. None of the programs below needed one.
 The Visual C++ v14 Redistributable (x64 and x86) was installed through
 `winbridge redist`. It returned exit code 0 both on the first install and when
 the same version was installed again.
+
+## Direct3D and .NET (2026-12-05)
+
+- Arch Linux, kernel 7.3.6, AMD Radeon R7 (Carrizo APU, RADV/radeonsi, Mesa 26.3.1), Wine 11.23
+  (system) and GE-Proton11-14, WinBridge 0.9.0.
+- Every run was confined (`isolation = bwrap`, `network = off`, sandbox on), with a real display
+  this time: the Direct3D results were read from screenshots, from each program's own report of
+  its renderer, and from the DLLs mapped into the running process (`/proc/<pid>/maps`).
+- Downloads came from the official sources over HTTPS and were checked before use.
+
+| Program | File (SHA-256) | Verification | Test | Result |
+|---|---|---|---|---|
+| KeePass 2.62 `.msi` (.NET Framework, WinForms) | `9130dc16…e12c27f1` | matches keepass.info/integrity.html | `chmod +x` + `./KeePass-2.62.msi` (kernel module); `install -- /qn`; `redist install <app> mono`; start | **works**: `./setup.msi` opens the setup wizard through WinBridge's installer path; silent install registers `KeePass.exe`; Wine Mono 11.3.0 installs (exit 0); KeePass starts on Wine Mono and shows its first-run dialog |
+| Wine Mono 11.3.0 | `df2dfc16…89d418d3` | matches the SHA-256 in Wine 11.23's `appwiz.cpl` (pacman-signed package) | `winbridge redist install <app> mono` (downloads and checks it itself) | **works**: verified, installed into the prefix in about 1 minute |
+| Godot 4.7.2 (x86-64) | `731980f9…aca1e953` (zip) | GitHub asset digest and `SHA512-SUMS.txt` | Project Manager with the default renderer, and with `--rendering-driver d3d12` | **works** by default (OpenGL 4.6 "Compatibility" renderer on Wine 11.23). Forced Direct3D 12: on Wine 11.23 (vkd3d) the device is created but compute pipelines fail and the window stays blank; on GE-Proton11-14 (vkd3d-proton, `d3d12.dll`/`d3d12core.dll` loaded) it draws correctly |
+| PPSSPP 1.20.4 x64 | `fbc9cd2f…4f17ff93` (zip) | GitHub asset digest | main menu with `--graphics=directx11` | **works** on both: Wine 11.23 (wined3d over OpenGL) and GE-Proton11-14 (DXVK `d3d11.dll`); PPSSPP reports "Direct3D 11". This version has no Direct3D 9 backend |
+
+None of these needed a profile: their defaults work. A program that forces Direct3D 12 should be
+pinned to Proton on GPUs like this one (`configure <app> --runtime proton-…`).
+
+Notes from these runs:
+- A console program started through Proton gets its own console window; its output does not
+  reach WinBridge's log. Start the GUI build of such programs under Proton.
+- A Proton prefix is created by Proton's launcher, a Python script (`python3` from `PATH`).
